@@ -797,3 +797,12 @@ def test_async_surfaces_rejections_in_reason():
     oc = t.ship(RecordBatch(records=(_spot(),), cursor_after=b""), _ident())
     assert oc.kind == "acked"
     assert oc.reason == "48/50 added, 2 rejected"
+
+
+def test_full_resolution_frequency_does_not_change_wsprnet_bytes():
+    """wspr-recorder's ``frequency_mhz_full`` (sub-Hz, for wsprdaemon.org)
+    is not wsprnet's: its line stays the integer-Hz frequency_hz's."""
+    plain = _v2_spot(freq_hz=18_106_073)
+    fine = _v2_spot(freq_hz=18_106_073)
+    fine.columns["frequency_mhz_full"] = 18.106073456
+    assert _record_to_mept(fine) == _record_to_mept(plain)

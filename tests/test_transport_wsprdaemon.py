@@ -1599,3 +1599,50 @@ def test_the_SERVER_accepts_a_receiver_this_builder_declared(tmp_path):
     # ...and the declaration is what admits them: the same rows, undeclared,
     # are refused.
     assert _arrivals(_kfs_tar(), "undeclared") == []
+
+
+# ---- sub-Hz frequency (G3ZIL 2026-11-23) ----
+#
+# wspr-recorder stores the decoder's frequency at full resolution in
+# ``frequency_mhz_full`` beside the integer ``frequency_hz`` dedupe key.
+# The extended line carries it to 9 decimals (%14.9f), as wsprdaemon
+# master 8819afa writes it; a row from before the field (frequency_hz only)
+# still renders, at 1 Hz.
+
+def test_extended_line_carries_full_resolution_frequency():
+    row = _row_v2(freq_hz=14_097_123)
+    row["frequency_mhz_full"] = 14.097123456
+    line = _format_extended_line(row, rx_call="AC0G/B1", rx_grid="EM38ww")
+    parts = line.split()
+    assert len(parts) == 34
+    assert parts[5] == "14.097123456"
+    # %14.9f: 14 wide, right-aligned, after dt's %5.2f (" 0.27").
+    assert " 0.27   14.097123456 VE7SAR" in line
+
+
+def test_extended_line_old_row_falls_back_to_frequency_hz():
+    row = _row_v2(freq_hz=14_097_123)
+    assert "frequency_mhz_full" not in row
+    line = _format_extended_line(row, rx_call="AC0G/B1", rx_grid="EM38ww")
+    parts = line.split()
+    assert len(parts) == 34
+    assert parts[5] == "14.097123000"
+    assert parts[20] == "20"            # band derived from the frequency
+
+
+def test_extended_line_full_frequency_survives_the_tar(tmp_path):
+    """The sink stores payload_json; the tar's line must keep 9 decimals."""
+    import json
+    row = _row_v2(band="20", freq_hz=14_097_123)
+    row["frequency_mhz_full"] = 14.097123456
+    row = json.loads(json.dumps(row))       # the payload_json round trip
+    blob = build_wsprdaemon_tar_from_records(
+        [_record_from_row(row)],
+        rx_call="AC0G/B1", rx_grid="EM38ww",
+        receiver="KA9Q_T3FD", rx_site="AC0G=B1_EM38ww",
+    )
+    with _open_tar_blob(blob) as tf:
+        spots = [m for m in tf.getmembers() if m.name.endswith("_wd_spots.txt")]
+        assert len(spots) == 1
+        text = tf.extractfile(spots[0]).read().decode()
+    assert text.split()[5] == "14.097123456"

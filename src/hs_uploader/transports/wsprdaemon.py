@@ -409,8 +409,11 @@ def build_wsprdaemon_tar(
 # parallel work item; wsprdaemon.org accepts a tar with only spots.
 
 
+# The frequency is %14.9f MHz, as wsprdaemon master (8819afa) writes it:
+# ubersdr's `wsprd -F` / `jt9 --fine-freq` measure it to 0.001 Hz, and
+# wsprdaemon-server reads the column with float(), whatever its width.
 _W_EXT_FMT = (
-    "%6s %4s %5.2f %6.2f %5.2f %12.7f %-14s %-6s "
+    "%6s %4s %5.2f %6.2f %5.2f %14.9f %-14s %-6s "
     "%2d %2d %4d %4d %4d %4d %2d %3d %3d %2d "
     "%6.1f %6.1f %4d %6s %12s "
     "%5d %6.1f %6.1f %6.1f %6.1f %6.1f %6.1f %6.1f %6.1f "
@@ -519,6 +522,22 @@ def _ts_from_iso(iso: str) -> tuple[str, str, str]:
     )
 
 
+def _row_freq_mhz(cols: dict) -> float:
+    """A wspr.spots row's frequency in MHz, at the best resolution it has.
+
+    ``frequency_mhz_full`` is the decoder's frequency as it printed it
+    (wspr-recorder, 2026-11-23 on); ``frequency_hz`` is the integer-Hz
+    dedupe key every row has, and the only frequency of older rows.
+    """
+    full = cols.get("frequency_mhz_full")
+    if full is not None:
+        try:
+            return float(full)
+        except (TypeError, ValueError):
+            pass
+    return cols["frequency_hz"] / 1_000_000.0
+
+
 def _format_extended_line(cols: dict, rx_call: str, rx_grid: str,
                            proxy_upload: bool = False) -> str:
     """Render one schema-v2 row dict as a 34-field wsprdaemon extended
@@ -528,7 +547,7 @@ def _format_extended_line(cols: dict, rx_call: str, rx_grid: str,
     Phase 2 of the SQLite cutover lands.
     """
     date, hhmm, _ = _ts_from_iso(cols["time"])
-    freq_mhz = cols["frequency_hz"] / 1_000_000.0
+    freq_mhz = _row_freq_mhz(cols)
     grid = cols.get("grid") or "none"
     # `drift_hz_per_s` was converted from wsprd's Hz/minute at producer
     # time; v1 extended format wants Hz/minute as int — convert back.
