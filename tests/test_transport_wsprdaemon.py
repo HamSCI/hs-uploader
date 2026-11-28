@@ -1364,6 +1364,17 @@ def test_station_drift_rows_become_chirp_jsonl():
     assert len(line) == 1 and _j.loads(line[0])["reporter_id"] == "AC0G/B4"
 
 
+def test_scout_tables_land_under_chirp():
+    # The chirp scout's sweep and dwell rows: the leaves must be the names
+    # wsprdaemon-server's sigmondb/ingest.py CHIRP_TABLES accepts.
+    recs = [_chirp_rec("sigmondb.sweep", time="2026-11-28T12:00:00Z", f_hz=14074000),
+            _chirp_rec("sigmondb.scout_dwell", time="2026-11-28T12:00:01Z", f_hz=14074000)]
+    names = _members(_chirp_tar(recs))
+    assert {"chirp/AC0G=B4_EM38ww/AC0G_B4/sweep.jsonl",
+            "chirp/AC0G=B4_EM38ww/AC0G_B4/scout_dwell.jsonl"} <= names
+    assert not any(n.startswith(("wsprdaemon/", "wspr/")) for n in names)
+
+
 def test_chirp_tables_match_the_server_ingest():
     from hs_uploader.transports.wsprdaemon import CHIRP_TABLES
     assert CHIRP_TABLES["sigmondb.station_drift"] == "station_drift"
