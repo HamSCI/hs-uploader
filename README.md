@@ -421,9 +421,10 @@ With `--features` it prints one feature word per line instead, sorted:
   sigmondb station_drift rows, as `chirp/<site>/<receiver>/station_drift.jsonl`.
   An older release logs "no chirp/ mapping" and drops them.  sigmond renders
   its daily drift pipeline only for a daemon that offers this word.
-  The same tar also ships the chirp scout's `sigmondb.sweep` and
-  `sigmondb.scout_dwell` rows, as `chirp/<site>/<receiver>/sweep.jsonl` and
-  `scout_dwell.jsonl`.
+- `sigmondb-scout` -- the wsprdaemon tar transport also ships the chirp
+  scout's sigmondb `sweep` and `scout_dwell` rows, as
+  `chirp/<site>/<receiver>/sweep.jsonl` and `scout_dwell.jsonl`.  An older
+  release logs "no chirp/ mapping" and drops them.
 - `sigmondb-tar` -- the wsprdaemon tar transport ships sigmondb arrival and
   capture rows in their own tagged tars (`tar_tag`).  sigmond renders a
   pipeline that `requires_features` this word only for a daemon that

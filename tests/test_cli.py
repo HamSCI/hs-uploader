@@ -267,7 +267,8 @@ def test_capabilities_features_names_what_this_release_does():
     out = _run_caps("--features")
     assert out.returncode == 0
     assert out.stdout == ("gate\npipelines.d\nsend-log-v3\nsender-key\n"
-                          "sigmondb-station-drift\nsigmondb-tar\nswitch-files\n")
+                          "sigmondb-scout\nsigmondb-station-drift\n"
+                          "sigmondb-tar\nswitch-files\n")
     assert out.stdout.splitlines() == sorted(out.stdout.splitlines())
 
 
@@ -278,6 +279,12 @@ def test_capabilities_lists_sigmondb_tar():
 def test_capabilities_lists_sigmondb_station_drift():
     # sigmond renders its drift pipeline only for an hs-uploader that says so.
     assert "sigmondb-station-drift" in _run_caps("--features").stdout.splitlines()
+
+
+def test_capabilities_lists_sigmondb_scout():
+    # The chirp scout's sweep and dwell rows ride the tar only from a release
+    # that says so.
+    assert "sigmondb-scout" in _run_caps("--features").stdout.splitlines()
 
 
 # ---- sink status (spec 6.2) ----------------------------------------------------------
