@@ -344,6 +344,14 @@ out and the source logs one ERROR line per exception type, then a
 reminder every 6 hours.  The source reads the library's default paths
 when given none, so wspr-recorder's in-process shim filters too.
 
+A cycle's riders are its `psk.spots` rows timed from the cycle's start up
+to the next cycle's start, compared as instants (the sink stores psk
+times as `+00:00`, the WSPR cycles read `Z`).  With `include_psk`, a cycle
+also waits `psk_grace_sec` (60 s) past its end before it ships: its WSPR
+rows are in a few seconds after the cycle ends, but meteor-scatter writes
+a 15 s MSK144 cycle 10 s after its first spot, so the last slot's spots
+land 20-30 s later.  A rider written after its cycle ships never rides.
+
 ### Commands
 
 ```bash

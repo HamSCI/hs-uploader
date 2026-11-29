@@ -581,3 +581,60 @@ def test_build_layout_defaults_to_the_manifests_sinks_dir_and_marker(tree):
         paths=daemon.SinkPaths(tree.sinks, tree.marker))
     assert pipes[0].source.sinks_dir == tree.sinks
     assert pipes[0].source.marker == tree.marker
+
+
+# ---- rider timing (psk-rider-loss, 2026-11-29) -------------------------------
+#
+# The sink writer stores a psk row's time with datetime.isoformat(), so it ends
+# "+00:00"; the cycles come from WSPR rows, which end "Z".  Compared as text,
+# "...T00:00:00+00:00" sorts below "...T00:00:00Z", so a rider timed exactly on
+# its cycle's start fell into the previous cycle's window -- shipped before the
+# row existed -- and never rode.  And a cycle shipped as soon as its WSPR rows
+# existed, a few seconds after it ended, so a rider written later than that
+# (meteor-scatter flushes a 15 s cycle 10 s after its first spot) never rode.
+
+
+def _clock(iso):
+    from datetime import datetime
+    t = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    return lambda: t
+
+
+def test_a_rider_on_the_cycle_start_rides_with_its_own_cycle(tree):
+    for cyc in (C1, C2):
+        _add(tree.db, "wspr", "noise", {"time": cyc, "k": f"n-{cyc}"},
+             producer="wspr-recorder")
+    _add(tree.db, "psk", "spots", {"time": "2026-01-05T00:00:00+00:00",
+                                   "k": "on-start"}, producer="meteor-scatter")
+    _add(tree.db, "psk", "spots", {"time": "2026-01-05T00:01:45+00:00",
+                                   "k": "mid"}, producer="meteor-scatter")
+    _add(tree.db, "psk", "spots", {"time": "2026-01-05T00:02:00+00:00",
+                                   "k": "next-start"}, producer="meteor-scatter")
+    src = WsprCycleSource(db_path=tree.db, include_psk=True, sinks_dir=tree.sinks,
+                          marker=tree.tmp / "absent")
+    b1, b2 = _batches(src)
+    assert _keys(b1, "psk.spots") == ["on-start", "mid"]
+    assert _keys(b2, "psk.spots") == ["next-start"]
+
+
+def test_a_cycle_with_riders_waits_for_late_riders(tree):
+    _add(tree.db, "wspr", "noise", {"time": C1, "k": "n1"}, producer="wspr-recorder")
+    _add(tree.db, "psk", "spots", {"time": "2026-01-05T00:01:30+00:00", "k": "early"},
+         producer="meteor-scatter")
+    kw = dict(db_path=tree.db, include_psk=True, sinks_dir=tree.sinks,
+              marker=tree.tmp / "absent")
+    # 10 s after C1 ends its WSPR rows are in, but a rider may still be coming.
+    assert _batches(WsprCycleSource(now_fn=_clock("2026-01-05T00:02:10Z"), **kw)) == []
+    # The last MSK144 slot of the cycle lands 25 s after the cycle ends.
+    _add(tree.db, "psk", "spots", {"time": "2026-01-05T00:01:45+00:00", "k": "late"},
+         producer="meteor-scatter")
+    (b,) = _batches(WsprCycleSource(now_fn=_clock("2026-01-05T00:03:01Z"), **kw))
+    assert _keys(b, "psk.spots") == ["early", "late"]
+    assert _keys(b, "wspr.noise") == ["n1"]
+
+
+def test_without_riders_a_cycle_ships_as_soon_as_it_ends(tree):
+    _add(tree.db, "wspr", "noise", {"time": C1, "k": "n1"}, producer="wspr-recorder")
+    src = WsprCycleSource(db_path=tree.db, now_fn=_clock("2026-01-05T00:02:10Z"))
+    (b,) = _batches(src)
+    assert _keys(b, "wspr.noise") == ["n1"]

@@ -39,7 +39,7 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 from .. import sinkswitch
 from ..core import Record, RecordBatch
@@ -60,6 +60,10 @@ HEALTH_NOOP = "noop"
 # Treated as the primary_table for routing; this source covers both
 # wspr.spots and wspr.noise so neither would be quite right.
 _LOGICAL_TABLE = "wspr.cycle"
+# With include_psk, how long a cycle waits past its end for late riders.
+# meteor-scatter writes a 15 s MSK144 cycle 10 s after its first spot, so
+# the cycle's last slot lands ~20-30 s after the WSPR cycle ends.
+PSK_RIDER_GRACE_SEC = 60.0
 
 # The psk rider gate (spec sink-2b-part2 §5).  Producers whose decision
 # is remembered for the once-per-change INFO line, and exception types
@@ -95,6 +99,8 @@ class WsprCycleSource:
         include_psk: bool = False,
         sinks_dir: Optional[Path | str] = None,
         marker: Optional[Path | str] = None,
+        psk_grace_sec: float = PSK_RIDER_GRACE_SEC,
+        now_fn: Optional[Callable[[], datetime]] = None,
     ):
         """``db_path`` is the sink.db path (default: ``sink_path()``; must be readable by the
         uploader's runtime user).  ``ship_buffer_sec`` is a defensive
@@ -129,6 +135,12 @@ class WsprCycleSource:
         ``sinkswitch.marker_path()``, read at each cycle.  The gate stays on
         by default, so wspr-recorder's in-process shim, which passes
         neither, filters too.  The daemon passes the paths it uses.
+
+        ``psk_grace_sec``: with ``include_psk``, a cycle waits this long
+        past its end before it ships, so a rider written late still rides
+        (meteor-scatter writes a 15 s cycle's spots 10 s after the first
+        lands; the cycle's WSPR rows are in a few seconds after it ends).
+        ``now_fn`` returns the current UTC time (tests).
         """
         if db_path is None:
             db_path = (_sink_writer.sink_path()
@@ -145,6 +157,8 @@ class WsprCycleSource:
         self.include_psk = bool(include_psk)
         self.sinks_dir = None if sinks_dir is None else Path(sinks_dir)
         self.marker = None if marker is None else Path(marker)
+        self.psk_grace_sec = float(psk_grace_sec)
+        self._now = now_fn or (lambda: datetime.now(timezone.utc))
         # producer -> True while its psk rows are left out (capped).
         self._left_out: dict[str, bool] = {}
         self._cap_said = False
@@ -193,7 +207,7 @@ class WsprCycleSource:
         else:
             # Single-receiver: ship everything before the in-progress
             # cycle (original behaviour).
-            ceiling_iso = self._cycle_floor_iso(datetime.now(timezone.utc))
+            ceiling_iso = self._cycle_floor_iso(self._now())
 
         # Find distinct cycles past the cursor and at/before the ceiling.
         # `json_extract` lets us pull the cycle timestamp without parsing
@@ -219,6 +233,13 @@ class WsprCycleSource:
             "ORDER BY cycle ASC"
         )
         cycles = [row[0] for row in conn.execute(sql, (cursor_iso, ceiling_iso))]
+        if self.include_psk:
+            # A rider may land after its cycle ends; hold the cycle (and,
+            # in order, every later one) until the grace has passed.
+            cutoff = self._now() - timedelta(minutes=2, seconds=self.psk_grace_sec)
+            held = [c for c in cycles if _parse_cycle(c) > cutoff]
+            if held:
+                cycles = cycles[:cycles.index(held[0])]
         if not cycles:
             return
 
@@ -418,8 +439,14 @@ class WsprCycleSource:
                 f"SELECT payload_json, {producer_sql} FROM pending_uploads "
                 "WHERE target_db = 'psk' AND target_table = 'spots' "
                 + local_sql +
-                "  AND json_extract(payload_json, '$.time') >= ? "
-                "  AND json_extract(payload_json, '$.time') < ? "
+                # julianday, not text: the sink stores psk times as
+                # "...+00:00", the cycles read "...Z", and as text "+" sorts
+                # below "Z" -- a rider on the cycle's start fell into the
+                # previous, already shipped cycle.
+                "  AND julianday(json_extract(payload_json, '$.time')) "
+                "      >= julianday(?) "
+                "  AND julianday(json_extract(payload_json, '$.time')) "
+                "      < julianday(?) "
                 "ORDER BY id ASC",
                 (cycle_iso, next_cycle_iso),
             ):
@@ -571,6 +598,16 @@ class WsprCycleSource:
             logger.info(
                 "WsprCycleSource: psk rows from %s ride in the wsprdaemon tar "
                 "again", producer)
+
+
+def _parse_cycle(cycle_iso: str) -> datetime:
+    """A cycle's start as an aware datetime; an unparsable one reads as the
+    distant past, so the grace never holds it."""
+    try:
+        t = datetime.fromisoformat(cycle_iso.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
 def _encode_cursor(cycle_iso: str) -> bytes:

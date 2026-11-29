@@ -570,14 +570,15 @@ def test_a_changed_cycle_bundle_disagrees(tmp_path, capsys, old, new):
 
 def test_a_changed_cycle_judgement_at_now_disagrees(tmp_path, capsys):
     manifest, sink, watermarks, _ = _station(tmp_path)
-    # NEW counts a cycle closed two minutes early.  At 12:03:30 the 12:02
-    # cycle is still open, so OLD ships nothing and NEW ships the cycle.
+    # NEW drops the wait for late psk riders.  At 12:04:30 the 12:02 cycle
+    # has ended but its riders' grace has not passed, so OLD ships nothing
+    # and NEW ships the cycle.
     tree = _changed_tree(
         tmp_path, "sources/wspr_cycle.py",
-        "floor -= timedelta(seconds=self.ship_buffer_sec)",
-        "floor += timedelta(minutes=2)")
+        "cutoff = self._now() - timedelta(minutes=2, seconds=self.psk_grace_sec)",
+        "cutoff = self._now()")
     code, out, _ = _run(capsys, manifest, sink, watermarks, new=tree,
-                        now="2026-10-07T12:03:30Z")
+                        now="2026-10-07T12:04:30Z")
     assert code == 1
     cycle = _section(out, "wspr-wsprdaemon")
     assert cycle.startswith("wspr-wsprdaemon: DISAGREE")
