@@ -429,6 +429,12 @@ With `--features` it prints one feature word per line instead, sorted:
   sigmondb station_drift rows, as `chirp/<site>/<receiver>/station_drift.jsonl`.
   An older release logs "no chirp/ mapping" and drops them.  sigmond renders
   its daily drift pipeline only for a daemon that offers this word.
+- `sigmondb-hfdl-probe` -- the wsprdaemon tar transport also ships the HFDL
+  probe's sigmondb `hfdl_frame`, `hfdl_heard` and `hfdl_listen` rows, as
+  `chirp/<site>/<receiver>/hfdl_frame.jsonl`, `hfdl_heard.jsonl` and
+  `hfdl_listen.jsonl`.  An older release logs "no chirp/ mapping" and drops
+  them.  sigmond renders the HFDL pipelines only for a daemon that offers
+  this word.
 - `sigmondb-scout` -- the wsprdaemon tar transport also ships the chirp
   scout's sigmondb `sweep` and `scout_dwell` rows, as
   `chirp/<site>/<receiver>/sweep.jsonl` and `scout_dwell.jsonl`.  An older

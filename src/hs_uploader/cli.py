@@ -35,13 +35,15 @@ from .watermark.sqlite import SqliteWatermarkStore, default_path
 
 
 # A word appears only in the release that ships its code complete (spec 7.1).
+# "sigmondb-hfdl-probe": the wsprdaemon tar carries sigmondb.hfdl_frame,
+# hfdl_heard and hfdl_listen rows (chirp/.../hfdl_frame.jsonl and so on).
 # "sigmondb-scout": the wsprdaemon tar carries sigmondb.sweep and
 # sigmondb.scout_dwell rows (chirp/.../sweep.jsonl, scout_dwell.jsonl).
 # "sigmondb-station-drift": the wsprdaemon tar carries sigmondb.station_drift
 # rows (chirp/.../station_drift.jsonl); an older release drops them.
 FEATURES = ("gate", "pipelines.d", "send-log-v3", "sender-key",
-            "sigmondb-scout", "sigmondb-station-drift", "sigmondb-tar",
-            "switch-files")
+            "sigmondb-hfdl-probe", "sigmondb-scout", "sigmondb-station-drift",
+            "sigmondb-tar", "switch-files")
 
 # The production manifest; sinks/ beside it is the real switch directory.
 _REAL_MANIFEST = "/etc/hs-uploader/pipelines.toml"

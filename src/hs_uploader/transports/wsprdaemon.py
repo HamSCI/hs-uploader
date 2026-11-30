@@ -204,11 +204,15 @@ _UNTAGGED_MSG = ("sigmondb rows on a transport without tar_tag: the tar "
 
 # sigmondb table -> chirp/<site>/<receiver>/<leaf>.jsonl; the leaf must be a
 # name wsprdaemon-server's sigmondb/ingest.py CHIRP_TABLES accepts.  The
-# chirp scout's sweep and scout_dwell rows ride the same tar.
+# chirp scout's sweep and scout_dwell rows ride the same tar, as do the HFDL
+# probe's hfdl_frame, hfdl_heard and hfdl_listen rows.
 CHIRP_TABLES = {"sigmondb.arrival": "arrival", "sigmondb.capture": "capture",
                 "sigmondb.station_drift": "station_drift",
                 "sigmondb.sweep": "sweep",
-                "sigmondb.scout_dwell": "scout_dwell"}
+                "sigmondb.scout_dwell": "scout_dwell",
+                "sigmondb.hfdl_frame": "hfdl_frame",
+                "sigmondb.hfdl_heard": "hfdl_heard",
+                "sigmondb.hfdl_listen": "hfdl_listen"}
 
 # wsprdaemon.org's shared FTP-fallback bootstrap credential — the same
 # `noisegraphs` account every wsprdaemon client uses to ship its first tar

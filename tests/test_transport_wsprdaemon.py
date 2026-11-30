@@ -1375,6 +1375,19 @@ def test_scout_tables_land_under_chirp():
     assert not any(n.startswith(("wsprdaemon/", "wspr/")) for n in names)
 
 
+def test_hfdl_tables_land_under_chirp():
+    # The HFDL probe's rows: the leaves must be the names wsprdaemon-server's
+    # sigmondb/ingest.py accepts.
+    recs = [_chirp_rec("sigmondb.hfdl_frame", time="2026-11-30T12:00:00Z", f_hz=8957000),
+            _chirp_rec("sigmondb.hfdl_heard", time="2026-11-30T12:00:01Z", f_hz=8957000),
+            _chirp_rec("sigmondb.hfdl_listen", time="2026-11-30T12:00:00Z", f_hz=8957000)]
+    names = _members(_chirp_tar(recs))
+    assert {"chirp/AC0G=B4_EM38ww/AC0G_B4/hfdl_frame.jsonl",
+            "chirp/AC0G=B4_EM38ww/AC0G_B4/hfdl_heard.jsonl",
+            "chirp/AC0G=B4_EM38ww/AC0G_B4/hfdl_listen.jsonl"} <= names
+    assert not any(n.startswith(("wsprdaemon/", "wspr/")) for n in names)
+
+
 def test_chirp_tables_match_the_server_ingest():
     from hs_uploader.transports.wsprdaemon import CHIRP_TABLES
     assert CHIRP_TABLES["sigmondb.station_drift"] == "station_drift"
