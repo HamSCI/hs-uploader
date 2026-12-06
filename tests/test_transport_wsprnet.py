@@ -171,6 +171,7 @@ def test_v2_fmode_uses_jt9_format():
     ("F5", 6, 5),     # FST4W-300
     ("F15", 16, 15),  # FST4W-900
     ("F30", 31, 30),  # FST4W-1800
+    ("W15", 15, 15),  # WSPR-15
 ])
 def test_mode_code_is_wsprnets_not_wsprdaemons(mode, pkt_mode, wsprnet_code):
     """wspr-recorder stores wsprdaemon's pkt_mode (W2 2, F2 3, F5 6, F15 16,
@@ -180,6 +181,14 @@ def test_mode_code_is_wsprnets_not_wsprdaemons(mode, pkt_mode, wsprnet_code):
     decode_mode.WSPRNET_MODE_MAP, which only its legacy upload path used."""
     line = _record_to_mept(_v2_spot(mode=mode, pkt_mode=pkt_mode))
     assert line.split()[-1] == str(wsprnet_code)
+
+
+def test_wspr15_posts_in_the_wspr_format():
+    """WSPR-15 comes from wsprd, as WSPR-2 does, so its line keeps wsprd's
+    two-decimal sync and its drift, which the FST4W format drops."""
+    r = _v2_spot(mode="W15", pkt_mode=15, drift_hz_per_s=0.1)
+    assert _record_to_mept(r) == _record_to_mept(
+        _v2_spot(drift_hz_per_s=0.1))[:-2] + "15"
 
 
 def test_legacy_code_column_is_translated_too():

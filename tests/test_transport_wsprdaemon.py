@@ -451,6 +451,20 @@ def test_tar_carries_wsprdaemon_code_and_the_real_name(mode, pkt_mode):
     assert body.split()[17] == "16"
 
 
+def test_tar_carries_wspr15_as_code_15():
+    """WSPR-15 keeps wsprdaemon's legacy code 15, which F15 (16) never used."""
+    rec = _record_from_row(_row_v2(band="2200", mode="W15", pkt_mode=15))
+    blob = build_wsprdaemon_tar_from_records(
+        [rec], rx_call="G3ZIL", rx_grid="IO90hw",
+        receiver="KA9Q_T3FD", rx_site="G3ZIL_IO90hw")
+    with _open_tar_blob(blob) as tf:
+        name = next(n for n in tf.getnames() if n.endswith("_spots.txt"))
+        parts = tf.extractfile(name).read().decode().split()
+    assert "_W15_20260514_115800_wd_spots.txt" in name
+    assert len(parts) == 34
+    assert parts[17] == "15"
+
+
 def test_tar_from_records_layout(tmp_path):
     rows = [
         _row_v2(band="30", mode="W2", callsign="VE7SAR"),

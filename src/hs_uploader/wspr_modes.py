@@ -1,6 +1,6 @@
 """The WSPR and FST4W modes, defined once.
 
-A mode's name (W2, F2, F5, F15, F30) is its identity.  Numbers exist only
+A mode's name (W2, F2, F5, F15, F30, W15) is its identity.  Numbers exist only
 because two wire formats want them, and the two disagree:
 
 - wsprnet.org's MEPT mode column: 2, 3, 5, 15, 30.
@@ -26,7 +26,7 @@ from typing import Any, Mapping, Optional
 
 @dataclass(frozen=True)
 class WsprMode:
-    name: str             # W2, F2, F5, F15, F30
+    name: str             # W2, F2, F5, F15, F30, W15
     label: str            # WSPR-2, FST4W-120, ...
     period_s: int
     wsprnet_code: int     # wsprnet.org MEPT mode column
@@ -39,6 +39,9 @@ MODES: tuple[WsprMode, ...] = (
     WsprMode("F5",  "FST4W-300",   300,  5,  6),
     WsprMode("F15", "FST4W-900",   900, 15, 16),
     WsprMode("F30", "FST4W-1800", 1800, 30, 31),
+    # WSPR-15 (wsprd -m).  wsprnet gives it 15, as WSJT-X always has, the
+    # same number as FST4W-900; on wsprdaemon's scale 15 is its own.
+    WsprMode("W15", "WSPR-15",     900, 15, 15),
 )
 
 BY_NAME: dict[str, WsprMode] = {m.name: m for m in MODES}
