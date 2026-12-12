@@ -638,3 +638,78 @@ def test_without_riders_a_cycle_ships_as_soon_as_it_ends(tree):
     src = WsprCycleSource(db_path=tree.db, now_fn=_clock("2026-01-05T00:02:10Z"))
     (b,) = _batches(src)
     assert _keys(b, "wspr.noise") == ["n1"]
+
+
+# ---- a window with psk rows and no WSPR rows (WB6CXC-7, 2026-12-11) -------
+#
+# radiod restarted at 19:03Z and the clients after it, so WSPR wrote nothing
+# for the 19:04 cycle; meteor-scatter's 19:05:00 MSK144 spot had no cycle to
+# ride, the cursor moved past it, and the trim deleted it.
+
+C3 = "2026-01-05T00:04:00Z"
+
+
+def _psk_row(db, iso, k, producer="meteor-scatter"):
+    _add(db, "psk", "spots", {"time": iso, "k": k}, producer=producer)
+
+
+def test_psk_rows_in_a_window_without_wspr_rows_still_ship(tree):
+    _add(tree.db, "wspr", "noise", {"time": C1, "k": "n1"}, producer="wspr-recorder")
+    _psk_row(tree.db, "2026-01-05T00:02:15+00:00", "msk-orphan")
+    _psk_row(tree.db, "2026-01-05T00:03:30+00:00", "ft8-orphan", "psk-recorder")
+    _add(tree.db, "wspr", "noise", {"time": C3, "k": "n3"}, producer="wspr-recorder")
+    src = WsprCycleSource(db_path=tree.db, include_psk=True, sinks_dir=tree.sinks,
+                          marker=tree.tmp / "absent")
+    got = _batches(src)
+    assert [b.cursor_after for b in got] == [C1.encode(), C2.encode(), C3.encode()]
+    assert [r.table for r in got[1].records] == ["psk.spots", "psk.spots"]
+    assert _keys(got[1]) == ["msk-orphan", "ft8-orphan"]
+
+
+def test_a_psk_window_that_has_wspr_rows_ships_once(tree):
+    # The WSPR cycle reads "...Z" and the psk row "+00:00": one instant.
+    _add(tree.db, "wspr", "noise", {"time": C1, "k": "n1"}, producer="wspr-recorder")
+    _psk_row(tree.db, "2026-01-05T00:00:00+00:00", "on-start")
+    _psk_row(tree.db, "2026-01-05T00:01:00+00:00", "mid")
+    src = WsprCycleSource(db_path=tree.db, include_psk=True, sinks_dir=tree.sinks,
+                          marker=tree.tmp / "absent")
+    (b,) = _batches(src)
+    assert b.cursor_after == C1.encode()
+    assert _keys(b) == ["n1", "on-start", "mid"]
+
+
+def test_a_psk_only_window_left_out_by_the_gate_ships_nothing(tree):
+    _psk_row(tree.db, "2026-01-05T00:02:15+00:00", "ft8-fill", "psk-recorder")
+    _add(tree.db, "wspr", "noise", {"time": C3, "k": "n3"}, producer="wspr-recorder")
+    _switch(tree.sinks, "psk-recorder", "fill")
+    assert [_keys(b) for b in _batches(_src(tree))] == [["n3"]]
+    # The same window with its producer at upload ships.
+    _switch(tree.sinks, "psk-recorder", "upload")
+    assert [_keys(b) for b in _batches(_src(tree))] == [["ft8-fill"], ["n3"]]
+
+
+def test_a_psk_only_window_waits_for_late_riders(tree):
+    _psk_row(tree.db, "2026-01-05T00:02:15+00:00", "early")
+    kw = dict(db_path=tree.db, include_psk=True, sinks_dir=tree.sinks,
+              marker=tree.tmp / "absent")
+    assert _batches(WsprCycleSource(now_fn=_clock("2026-01-05T00:04:10Z"), **kw)) == []
+    (b,) = _batches(WsprCycleSource(now_fn=_clock("2026-01-05T00:05:01Z"), **kw))
+    assert b.cursor_after == C2.encode() and _keys(b) == ["early"]
+
+
+def test_without_include_psk_a_psk_only_window_is_not_a_cycle(tree):
+    _psk_row(tree.db, "2026-01-05T00:02:15+00:00", "msk")
+    _add(tree.db, "wspr", "noise", {"time": C3, "k": "n3"}, producer="wspr-recorder")
+    src = WsprCycleSource(db_path=tree.db, sinks_dir=tree.sinks,
+                          marker=tree.tmp / "absent")
+    assert [b.cursor_after for b in _batches(src)] == [C3.encode()]
+
+
+def test_a_psk_only_window_logs_that_it_has_no_wspr_rows(tree, caplog):
+    _psk_row(tree.db, "2026-01-05T00:02:15+00:00", "msk")
+    src = WsprCycleSource(db_path=tree.db, include_psk=True, sinks_dir=tree.sinks,
+                          marker=tree.tmp / "absent")
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        _batches(src)
+    assert any("no WSPR rows" in r.getMessage() for r in caplog.records
+               if r.name == LOGGER)

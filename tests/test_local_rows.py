@@ -238,3 +238,17 @@ def test_wspr_cycle_today_all_local_zero_matches_unfiltered(tmp_path):
     src = WsprCycleSource(db_path=tmp_path / "s.db", start_at="beginning",
                           include_psk=True)
     assert _keys(src.iter_batches(b"", 100)) == [["a", "b", "p"]]
+
+
+def test_wspr_cycle_local_psk_rows_open_no_psk_only_window(tmp_path):
+    conn = _db(tmp_path / "s.db")
+    _add(conn, "psk", "spots", {"time": "2026-10-21T00:02:15+00:00", "k": "f32"}, local=1)
+    _add(conn, "wspr", "noise", {"time": C3, "k": "n3"})
+    src = WsprCycleSource(db_path=tmp_path / "s.db", start_at="beginning",
+                          include_psk=True)
+    assert [b.cursor_after for b in src.iter_batches(b"", 100)] == [C3.encode()]
+    # The same row unmarked opens its window.
+    _add(conn, "psk", "spots", {"time": "2026-10-21T00:02:20+00:00", "k": "sent"})
+    src = WsprCycleSource(db_path=tmp_path / "s.db", start_at="beginning",
+                          include_psk=True)
+    assert _keys(src.iter_batches(b"", 100)) == [["sent"], ["n3"]]

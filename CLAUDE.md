@@ -340,7 +340,12 @@ explicit even when no third-party deps are required.
   so wspr-recorder's shim filters too; the daemon passes its own paths
   through `pipeline_factory`.  A check that raises keeps every rider of
   that cycle out and ships the WSPR rows.  The per-cycle INFO line counts
-  `psk left out`.
+  `psk left out`.  A 2-min window holding psk rows but no WSPR rows
+  (radiod or wspr-recorder restarting) becomes a cycle of its own
+  (`_add_psk_only_windows`), named "...Z" like a WSPR cycle and compared as
+  an instant, under the same cursor, ceiling, grace and gate; before this,
+  the cursor passed such a window and the trim deleted its rows (WB6CXC-7,
+  2026-12-11).  It logs "has no WSPR rows; shipping its N psk alone".
 - `capabilities --features` prints `gate` (`cli.FEATURES`).  The word
   promises all of: the pump gate (rules 1-5), the starting record, the
   writer check, the rider check, `sink set` and `sink mark-carried`.

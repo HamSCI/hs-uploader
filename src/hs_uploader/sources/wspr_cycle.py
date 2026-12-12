@@ -234,6 +234,8 @@ class WsprCycleSource:
         )
         cycles = [row[0] for row in conn.execute(sql, (cursor_iso, ceiling_iso))]
         if self.include_psk:
+            cycles = self._add_psk_only_windows(
+                conn, cycles, cursor_iso, ceiling_iso, op, local_sql)
             # A rider may land after its cycle ends; hold the cycle (and,
             # in order, every later one) until the grace has passed.
             cutoff = self._now() - timedelta(minutes=2, seconds=self.psk_grace_sec)
@@ -482,7 +484,13 @@ class WsprCycleSource:
         if not records:
             return None
 
-        if n_noise == 0 and n_spots > 0:
+        if n_noise == 0 and n_spots == 0:
+            logger.info(
+                "WsprCycleSource: cycle %s has no WSPR rows; shipping its "
+                "%d psk alone (%d psk left out)",
+                cycle_iso, n_psk, n_left_out,
+            )
+        elif n_noise == 0 and n_spots > 0:
             logger.warning(
                 "WsprCycleSource: cycle %s shipping spots-only "
                 "(%d spots, 0 noise rows, %d psk, %d psk left out) — noise "
@@ -508,6 +516,48 @@ class WsprCycleSource:
             cursor_after=_encode_cursor(cycle_iso),
             commit_token=b"",  # commit() is a no-op
         )
+
+    def _add_psk_only_windows(
+        self, conn: sqlite3.Connection, cycles: list[str], cursor_iso: str,
+        ceiling_iso: str, op: str, local_sql: str,
+    ) -> list[str]:
+        """``cycles`` plus each 2-min window past the cursor that holds psk
+        rows but no WSPR rows, oldest first.
+
+        psk rows ride a WSPR cycle's tar.  A window where WSPR wrote nothing
+        (radiod or wspr-recorder restarting, found on WB6CXC-7 2026-12-11)
+        had no cycle, so the cursor passed its psk rows and the trim deleted
+        them.  Such a window becomes a cycle of its own, named as a WSPR
+        cycle would be ("...Z"), within the same cursor and ceiling.
+        Windows compare as instants: psk rows read "+00:00", WSPR "Z".
+        """
+        cursor_dt = _parse_cycle(cursor_iso)
+        ceiling_dt = _parse_cycle(ceiling_iso)
+        have = {_parse_cycle(c) for c in cycles}
+        extra: dict[datetime, str] = {}
+        # An empty cursor (start_at = "beginning") bounds nothing;
+        # julianday('') is NULL and would match no row.
+        since_sql, args = "", ()
+        if cursor_iso:
+            since_sql = ("  AND julianday(json_extract(payload_json, '$.time')) "
+                         "      >= julianday(?) ")
+            args = (cursor_iso,)
+        for (t,) in conn.execute(
+            "SELECT DISTINCT json_extract(payload_json, '$.time') "
+            "FROM pending_uploads "
+            "WHERE target_db = 'psk' AND target_table = 'spots' "
+            + local_sql + since_sql,
+            args,
+        ):
+            w = _cycle_floor(_parse_cycle(t))
+            if w <= cursor_dt or w in have or w in extra:
+                continue
+            if w > ceiling_dt or (op == "<" and w >= ceiling_dt):
+                continue
+            extra[w] = w.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not extra:
+            return cycles
+        return sorted([*cycles, *extra.values()], key=_parse_cycle)
 
     # -- the psk rider gate (spec sink-2b-part2 §5) -------------------------
 
@@ -608,6 +658,12 @@ def _parse_cycle(cycle_iso: str) -> datetime:
     except (ValueError, AttributeError):
         return datetime.min.replace(tzinfo=timezone.utc)
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def _cycle_floor(t: datetime) -> datetime:
+    """The start of the 2-min WSPR cycle holding ``t``."""
+    t = t.replace(second=0, microsecond=0)
+    return t - timedelta(minutes=t.minute % 2)
 
 
 def _encode_cursor(cycle_iso: str) -> bytes:
