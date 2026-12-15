@@ -713,3 +713,53 @@ def test_a_psk_only_window_logs_that_it_has_no_wspr_rows(tree, caplog):
         _batches(src)
     assert any("no WSPR rows" in r.getMessage() for r in caplog.records
                if r.name == LOGGER)
+
+
+# ---- the psk queries and the cycle-time index ------------------------------
+
+
+def test_riders_at_the_cycle_edges_in_either_utc_spelling(tree):
+    """[start, next start) holds for "Z", "+00:00" and fractional seconds."""
+    _add(tree.db, "wspr", "noise", {"time": C1, "k": "n"}, producer="wspr-recorder")
+    _switch(tree.sinks, "meteor-scatter", "upload")
+    for iso, k in (("2026-01-04T23:59:59+00:00", "before"),
+                   ("2026-01-04T23:59:59.999+00:00", "before-frac"),
+                   ("2026-01-05T00:00:00+00:00", "start"),
+                   ("2026-01-05T00:00:00Z", "start-z"),
+                   ("2026-01-05T00:00:00.250+00:00", "start-frac"),
+                   ("2026-01-05T00:01:59.900+00:00", "end-frac"),
+                   ("2026-01-05T00:01:59Z", "end-z"),
+                   ("2026-01-05T00:02:00+00:00", "next"),
+                   ("2026-01-05T00:02:00Z", "next-z")):
+        _psk_row(tree.db, iso, k)
+    by_cycle = {b.records[0].columns["time"]: _keys(b, "psk.spots")
+                for b in _batches(_src(tree)) if "n" in _keys(b)}
+    assert sorted(by_cycle[C1]) == sorted(
+        ["start", "start-z", "start-frac", "end-frac", "end-z"])
+
+
+def test_every_psk_query_bounds_the_cycle_time_index(tree):
+    """A psk query that julianday() alone bounds parses every stored psk row
+    (AC0G-B4 2026-12-15: 764 000 rows, 3.6 s of CPU every pump)."""
+    _cycle(tree.db)
+    src = _src(tree)
+    conn = src._connect()
+    seen = []
+    conn.set_trace_callback(seen.append)
+    assert _batches(src)
+    conn.set_trace_callback(None)
+    psk = [q for q in seen if "target_db = 'psk'" in q and q.startswith("SELECT")]
+    assert len(psk) >= 2, seen      # the window search and the cycle's riders
+    for q in psk:
+        plan = " ".join(r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + q))
+        assert "idx_pending_uploads_cycle_time" in plan and "<expr>>?" in plan, (q, plan)
+
+
+@pytest.mark.parametrize("iso,text", [
+    ("2026-01-05T00:00:00Z", "2026-01-05T00:00:00"),
+    ("2026-01-05T00:00:00.750+00:00", "2026-01-05T00:00:00"),
+    ("2026-01-05T02:00:00+02:00", "2026-01-05T00:00:00"),
+    ("not a time", "0001-01-01T00:00:00"),
+])
+def test_utc_text(iso, text):
+    assert wspr_cycle._utc_text(iso) == text

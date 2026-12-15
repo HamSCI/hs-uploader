@@ -444,13 +444,18 @@ class WsprCycleSource:
                 # julianday, not text: the sink stores psk times as
                 # "...+00:00", the cycles read "...Z", and as text "+" sorts
                 # below "Z" -- a rider on the cycle's start fell into the
-                # previous, already shipped cycle.
+                # previous, already shipped cycle.  The text range in front
+                # only narrows the rows through the cycle-time index; without
+                # it every stored psk row is parsed (_utc_text).
+                "  AND json_extract(payload_json, '$.time') >= ? "
+                "  AND json_extract(payload_json, '$.time') < ? "
                 "  AND julianday(json_extract(payload_json, '$.time')) "
                 "      >= julianday(?) "
                 "  AND julianday(json_extract(payload_json, '$.time')) "
                 "      < julianday(?) "
                 "ORDER BY id ASC",
-                (cycle_iso, next_cycle_iso),
+                (_utc_text(cycle_iso), _utc_text(next_cycle_iso),
+                 cycle_iso, next_cycle_iso),
             ):
                 try:
                     payload = json.loads(payload_json)
@@ -539,9 +544,12 @@ class WsprCycleSource:
         # julianday('') is NULL and would match no row.
         since_sql, args = "", ()
         if cursor_iso:
-            since_sql = ("  AND julianday(json_extract(payload_json, '$.time')) "
+            # The text bound lets the cycle-time index skip the rows already
+            # shipped (_utc_text); julianday decides.
+            since_sql = ("  AND json_extract(payload_json, '$.time') >= ? "
+                         "  AND julianday(json_extract(payload_json, '$.time')) "
                          "      >= julianday(?) ")
-            args = (cursor_iso,)
+            args = (_utc_text(cursor_iso), cursor_iso)
         for (t,) in conn.execute(
             "SELECT DISTINCT json_extract(payload_json, '$.time') "
             "FROM pending_uploads "
@@ -658,6 +666,17 @@ def _parse_cycle(cycle_iso: str) -> datetime:
     except (ValueError, AttributeError):
         return datetime.min.replace(tzinfo=timezone.utc)
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def _utc_text(cycle_iso: str) -> str:
+    """``cycle_iso`` as UTC text to the second, with no zone suffix.
+
+    A bound for the index on ``json_extract(payload_json, '$.time')``, which
+    julianday() cannot use.  Bare text sorts at or below both "...Z" and
+    "...+00:00" for the same second, so on UTC rows (what the sink's writers
+    store) ``>=`` and ``<`` against it keep the rows julianday keeps."""
+    t = _parse_cycle(cycle_iso).astimezone(timezone.utc)
+    return t.replace(microsecond=0, tzinfo=None).isoformat()
 
 
 def _cycle_floor(t: datetime) -> datetime:
