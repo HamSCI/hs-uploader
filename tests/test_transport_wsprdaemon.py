@@ -1402,6 +1402,15 @@ def test_hfdl_tables_land_under_chirp():
     assert not any(n.startswith(("wsprdaemon/", "wspr/")) for n in names)
 
 
+def test_hfdl_squitter_lands_under_chirp():
+    # hfdl-recorder 402b8ea: one sigmondb.hfdl_squitter row per analysed
+    # squitter window; wsprdaemon-server 61a28bd ingests the hfdl_squitter leaf.
+    recs = [_chirp_rec("sigmondb.hfdl_squitter", time="2026-12-14T12:00:00Z", f_hz=8957000)]
+    names = _members(_chirp_tar(recs))
+    assert "chirp/AC0G=B4_EM38ww/AC0G_B4/hfdl_squitter.jsonl" in names
+    assert not any(n.startswith(("wsprdaemon/", "wspr/")) for n in names)
+
+
 def test_chirp_tables_match_the_server_ingest():
     from hs_uploader.transports.wsprdaemon import CHIRP_TABLES
     assert CHIRP_TABLES["sigmondb.station_drift"] == "station_drift"

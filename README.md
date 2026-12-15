@@ -435,6 +435,11 @@ With `--features` it prints one feature word per line instead, sorted:
   `hfdl_listen.jsonl`.  An older release logs "no chirp/ mapping" and drops
   them.  sigmond renders the HFDL pipelines only for a daemon that offers
   this word.
+- `sigmondb-hfdl-squitter` -- the wsprdaemon tar transport also ships
+  hfdl-recorder's sigmondb `hfdl_squitter` rows, one per analysed squitter
+  window, as `chirp/<site>/<receiver>/hfdl_squitter.jsonl`.  An older release
+  logs "no chirp/ mapping" and drops them.  sigmond renders the
+  `hfdl-sigmondb-squitter` pipeline only for a daemon that offers this word.
 - `sigmondb-scout` -- the wsprdaemon tar transport also ships the chirp
   scout's sigmondb `sweep` and `scout_dwell` rows, as
   `chirp/<site>/<receiver>/sweep.jsonl` and `scout_dwell.jsonl`.  An older
