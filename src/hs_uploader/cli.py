@@ -59,6 +59,29 @@ def _euid() -> int:
     return os.geteuid()
 
 
+_RECONCILE_DOC = """\
+Re-list the PSWS sends of the last --days days and record, per dataset,
+whether every sent file still stands on the server at its sent size.
+It reports only: it sends nothing, creates no trigger and changes no
+send's outcome.  The daemon runs the same check once a day per PSWS
+pipeline.
+
+Run it as the service user, not root:
+  sudo -u hsupload hs-uploader reconcile
+Root's ssh config may lack a station's ProxyCommand, and a root run can
+leave root-owned WAL files beside watermarks.db that the daemon then
+cannot write.
+
+Days sent before this feature have no deliveries rows, so it does not
+check them.
+
+Exit status:
+  0  every dataset reads arrived, or there was nothing to check
+  1  a dataset reads missing or short
+  2  the manifest could not be read, or a listing failed (reconcile error)
+"""
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="hs-uploader",
@@ -209,6 +232,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Re-list recent PSWS sends and record whether each dataset "
              "is still on the server.  Reports only; exit 1 if any reads "
              "missing or short.",
+        description=_RECONCILE_DOC,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sp_rec.add_argument("--days", type=int, default=7)
     sp_rec.add_argument("--pipeline", default=None,
@@ -643,6 +668,14 @@ def _cmd_status(args, store: SqliteWatermarkStore) -> int:
 
 
 def _cmd_reconcile(args, store: SqliteWatermarkStore) -> int:
+    """Re-list recent PSWS sends; exit 0 all arrived, 1 any missing or
+    short, 2 unreadable manifest or failed listing.
+
+    Run it as the service user (hsupload), not root: root's ssh config may
+    lack a station's ProxyCommand, and a root run can leave root-owned WAL
+    files.  Days sent before the handoff checks have no deliveries rows and
+    are not checked.
+    """
     from .daemon import build_layout
     from .pipelines_d import load_layout
     from .transports.psws_magnetometer import PswsDatasetSftp

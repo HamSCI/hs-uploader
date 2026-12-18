@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from hs_uploader.cli import main
 from hs_uploader.watermark import SqliteWatermarkStore
 
@@ -456,3 +458,18 @@ def test_cli_reconcile_unexpected_error_is_not_a_traceback(tmp_path, capsys):
                       side_effect=ValueError("bad row")):
         assert _reconcile_run(tmp_path, listed=True) == 2
     assert "mag-psws reconcile error: bad row" in capsys.readouterr().out
+
+
+def test_cli_reconcile_help_documents_exits_and_user(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["reconcile", "--help"])
+    assert exc.value.code == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Exit status: 0 every dataset reads arrived" in out
+    assert " 1 a dataset reads missing or short" in out
+    assert " 2 the manifest could not be read, or a listing failed" in out
+    assert "every dataset reads arrived" in out
+    assert "missing or short" in out
+    assert "listing failed" in out
+    assert "hsupload" in out and "not root" in out
+    assert "no deliveries rows" in out
