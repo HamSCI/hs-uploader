@@ -220,6 +220,9 @@ def test_record_delivery_upserts_and_round_trips(tmp_path):
     store.record_delivery(pipeline="p", dataset="2026-12-01", dest_id="psws",
                           files=[("/a/x.zip", 10)],
                           sent_at="2026-12-02T00:00:00+00:00", verdict="sent")
+    store.record_check(pipeline="p", dataset="2026-12-01",
+                       checked_at="2026-12-01T12:00:00+00:00",
+                       check_verdict="present")
     store.record_delivery(pipeline="p", dataset="2026-12-01", dest_id="psws",
                           files=[("/a/y.zip", 20), ("/a/z.zip", 30)],
                           sent_at="2026-12-02T01:00:00+00:00", verdict="sent",
@@ -230,13 +233,14 @@ def test_record_delivery_upserts_and_round_trips(tmp_path):
     assert d.files == [("/a/y.zip", 20), ("/a/z.zip", 30)]
     assert (d.pipeline, d.dataset, d.dest_id, d.detail) == (
         "p", "2026-12-01", "psws", "again")
-    assert d.checked_at == "" and d.check_verdict == ""
+    assert d.checked_at == "" and d.check_verdict == ""   # resend cleared it
     store.record_check(pipeline="p", dataset="2026-12-01",
                        checked_at="2026-12-03T00:00:00+00:00",
                        check_verdict="present")
     d = store.deliveries("p", "")[0]
     assert (d.checked_at, d.check_verdict) == (
         "2026-12-03T00:00:00+00:00", "present")
+    assert d.detail == "again"                            # empty detail kept
     assert store.deliveries("p", "2026-12-02T02:00:00+00:00") == []
     assert store.deliveries("other", "") == []
 
@@ -253,11 +257,20 @@ def test_v3_store_skips_new_writes(tmp_path):
     store = SqliteWatermarkStore(tmp_path / "wm.db")
     _make_v3(store)
     assert not store.supports_deliveries
+    store._conn.execute(
+        "CREATE TABLE deliveries (pipeline TEXT NOT NULL, dataset TEXT NOT "
+        "NULL, dest_id TEXT NOT NULL DEFAULT '', files TEXT NOT NULL, "
+        "sent_at TEXT NOT NULL, verdict TEXT NOT NULL DEFAULT '', detail "
+        "TEXT NOT NULL DEFAULT '', checked_at TEXT NOT NULL DEFAULT '', "
+        "check_verdict TEXT NOT NULL DEFAULT '', PRIMARY KEY (pipeline, "
+        "dataset))")
+    store._conn.commit()
     store.record_delivery(pipeline="p", dataset="d", dest_id="x",
                           files=[("/f", 1)], sent_at="t", verdict="sent")
     store.record_check(pipeline="p", dataset="d", checked_at="t",
                        check_verdict="present")
-    assert store.deliveries("p", "") == []
+    assert store._conn.execute(
+        "SELECT count(*) FROM deliveries").fetchone()[0] == 0
     _attempt(store, sha256="ab" * 32)
     row = store.recent_attempts(1)[0]
     assert row["pipeline"] == "p" and row["client"] == "c"

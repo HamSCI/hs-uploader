@@ -990,3 +990,20 @@ def test_fresh_store_is_born_v4_with_deliveries(tmp_path):
     assert store.supports_deliveries
     assert set(_V4_COLS) <= set(_cols(db))
     assert _has_table(db, "deliveries")
+
+
+def test_migration_4_adds_only_missing_parts(tmp_path):
+    db = _v3_store(tmp_path)
+    conn = sqlite3.connect(db)
+    conn.execute("ALTER TABLE attempts ADD COLUMN sha256 TEXT NOT NULL "
+                 "DEFAULT ''")
+    conn.execute(schema._V4_DELIVERIES_DDL)   # as a new constructor leaves it
+    conn.commit()
+    conn.close()
+    rep = schema.migrate(db)
+    assert _version(db) == 4
+    cols = _cols(db)
+    assert all(cols.count(c) == 1 for c in _V4_COLS)
+    text = "\n".join(rep.lines)
+    assert "attempts.artifact" in text and "attempts.server" in text
+    assert "attempts.sha256" not in text and "deliveries" not in text

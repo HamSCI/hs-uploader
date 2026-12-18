@@ -49,7 +49,7 @@ def _v2_store_with_rows(directory: Path) -> Path:
     return db
 
 
-def test_v2_store_reaches_3(tmp_path):
+def test_v2_store_reaches_current(tmp_path):
     db = _v2_store_with_rows(tmp_path)
     before = {t: _digest(db, t) for t in _UNTOUCHED}
     old_attempts = sqlite3.connect(db).execute(
@@ -74,7 +74,7 @@ def test_v2_store_reaches_3(tmp_path):
     assert all(r[9] == "" and r[10] == "" for r in new)
 
 
-def test_v0_store_runs_1_2_3_in_order(tmp_path, capsys):
+def test_v0_store_runs_every_migration_in_order(tmp_path, capsys):
     db = _v0_store(tmp_path)
     assert main(["migrate", "--db", str(db)]) == 0
     out = capsys.readouterr().out
@@ -107,7 +107,7 @@ def _v3_store_with_no_producer_keys(directory: Path) -> Path:
     return db
 
 
-def test_fill_runs_at_version_3(tmp_path):
+def test_fill_runs_on_a_pre_split_store(tmp_path):
     db = _v3_store_with_no_producer_keys(tmp_path)
     SqliteWatermarkStore(db).close()      # opening adds nothing the fill needs
     rep = schema.migrate(str(db))
@@ -143,7 +143,7 @@ def test_old_writer_inserts_on_v3_store(tmp_path):
     assert row == ("", "")
 
 
-def test_new_store_stamped_3_with_new_schema(tmp_path):
+def test_new_store_stamped_current_with_new_schema(tmp_path):
     db = tmp_path / "w.db"
     SqliteWatermarkStore(db).close()
     assert _user_version(db) == 4
