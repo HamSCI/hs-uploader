@@ -50,6 +50,7 @@ from typing import Any, List, Optional
 
 from ..core import BatchPolicy, Outcome, RecordBatch
 from .. import wspr_modes
+from ..software import station_software
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +154,13 @@ class WsprNet:
     def batch_policy(self) -> BatchPolicy:
         return BatchPolicy(max_records=self._max_spots_per_upload)
 
+    def _wire_version(self) -> str:
+        """wsprnet's ``version`` field.  A SigMonD station names itself and
+        its release (``SigMonD_3.99``); any other host keeps
+        ``WD_<version>``, as wd-upload-wsprnet sent it."""
+        sw = station_software()
+        return sw.wsprnet() if sw is not None else f"WD_{self.version}"
+
     def ship(self, batch: RecordBatch, identity) -> Outcome:
         # Dedup once here so we can compute cycle attribution from
         # the EXACT records that go into the body (downstream
@@ -234,7 +242,7 @@ class WsprNet:
                 "anonymous uploads"
             )
         multipart = _build_multipart(
-            version=f"WD_{self.version}",
+            version=self._wire_version(),
             call=call,
             grid=grid,
             allmept=body,
@@ -292,7 +300,7 @@ class WsprNet:
           * ``"refused"`` — HTTP 4xx, which re-sending cannot change.
         """
         multipart = _build_multipart(
-            version=f"WD_{self.version}", call=call, grid=grid, allmept=body,
+            version=self._wire_version(), call=call, grid=grid, allmept=body,
         )
         req = urllib.request.Request(
             self.url,

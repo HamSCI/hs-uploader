@@ -456,6 +456,30 @@ imports the server's parser and asserts it reads back exactly what this
 builder wrote — the key names live in two repos with nothing joining them,
 and a rename on one side is silent.
 
+## The software a station's spots name (`software.py`)
+
+A SigMonD station's spots name SigMonD and its release, not "WD_4.0"
+(ledger item spot-software-name-sigmond).  `software.station_software()`
+reads the release from `/etc/sigmond-appliance/aligned.json` (`release`,
+written by `smd align`; a candidate reads `3.99-rc`), else the first word of
+`/etc/sigmond-appliance/version` (the image's first-boot record).  It
+re-reads only when either file's stat changes, so an alignment shows up on
+the next upload without a restart.  A host with neither file declares
+nothing, and every wire string stays as it was.
+
+- The wsprdaemon tar's `uploads_config.txt` gains `CLIENT_SOFTWARE=SigMonD`
+  and `CLIENT_SOFTWARE_VERSION=3.99`.  `CLIENT_VERSION` keeps its old value,
+  so a server that predates the keys still posts `WD_4.0`, never a false
+  `WD_3.99`.  wsprdaemon-server turns the keys into `SigMonD_3.99` for
+  wsprnet and `SigMonD 3.99` for PSKReporter.
+- The direct paths say the same: `WsprNet` posts `SigMonD_3.99` in place of
+  `WD_<version>`, and `PskReporterTcp` reports `SigMonD 3.99` in place of
+  whatever `decoding_software` its client passed.
+- `tests/conftest.py` points both paths at nothing for every test, so a run
+  on a station does not pick up its real release.
+- Contract test: `test_the_SERVER_reads_back_the_declared_software`
+  (skips without a wsprdaemon-server checkout beside this repo).
+
 ## watermarks.db schema version (`hs-uploader migrate`)
 
 `PRAGMA user_version` in `watermarks.db` holds the store's schema

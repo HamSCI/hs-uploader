@@ -202,3 +202,16 @@ def _isolate_from_the_hosts_sink(tmp_path, monkeypatch):
     # both; isolate both entry points.
     for name in ("sink_path", "_sink_choice"):
         monkeypatch.setattr(writer_mod, name, isolating(getattr(writer_mod, name)))
+
+
+@pytest.fixture(autouse=True)
+def _no_station_software(tmp_path_factory, monkeypatch):
+    """Every test sees a host that is not a SigMonD station unless it says
+    otherwise (tests/test_station_software.py), so a run ON a station does
+    not read its real /etc/sigmond-appliance and change the wire strings
+    other tests pin."""
+    from hs_uploader import software
+    none = tmp_path_factory.getbasetemp() / "no-sigmond-appliance"
+    monkeypatch.setattr(software, "ALIGNED_RECORD", none / "aligned.json")
+    monkeypatch.setattr(software, "IMAGE_VERSION_FILE", none / "version")
+    software._cache.clear()

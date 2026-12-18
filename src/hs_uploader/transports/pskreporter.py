@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from typing import Iterable, Iterator, List, Optional
 
 from ..core import BatchPolicy, Outcome, RecordBatch
+from ..software import station_software
 from ..payload.psk_pskr import (
     MAX_PACKET_LEN_TCP,
     ReceiverInfo,
@@ -246,11 +247,19 @@ class PskReporterTcp:
             message_bytes=msg_bytes,
         )
 
+    def _wire_software(self) -> str:
+        """The decodingSoftware field.  A SigMonD station names itself and
+        its release (``SigMonD 3.99``) whatever string its client passed
+        (psk-recorder's ``WD_4.0``, meteor-scatter's own name); any other
+        host sends ``decoding_software`` as given."""
+        sw = station_software()
+        return sw.pskreporter() if sw is not None else self.decoding_software
+
     def _receiver_info(self, identity) -> ReceiverInfo:
         return ReceiverInfo(
             callsign=identity.call or "",
             locator=identity.grid or "",
-            decoding_software=self.decoding_software,
+            decoding_software=self._wire_software(),
             antenna=self.antenna,
         )
 

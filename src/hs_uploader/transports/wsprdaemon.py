@@ -47,6 +47,7 @@ from typing import Iterable, List, Optional, Sequence
 
 from ..core import BatchPolicy, Outcome, RecordBatch
 from .. import wspr_modes
+from ..software import station_software
 from .wsprdaemon_receipts import receipts_dir, reconcile_receipts
 
 logger = logging.getLogger(__name__)
@@ -277,13 +278,26 @@ def _build_rx_site(call: str, grid: str) -> str:
     return f"{base}_{grid}" if grid else base
 
 
-def _config_bytes(version: str = "4.0") -> bytes:
+def _config_bytes(version: str = "4.0", software=None) -> bytes:
+    """uploads_config.txt.
+
+    ``software`` (a :class:`hs_uploader.software.StationSoftware`, or None)
+    adds ``CLIENT_SOFTWARE`` and ``CLIENT_SOFTWARE_VERSION``: a SigMonD
+    station's declaration of what made its spots, which wsprdaemon-server
+    passes on to wsprnet.org and PSKReporter.  ``CLIENT_VERSION`` stays
+    as it was, so a server that predates the declaration keeps posting
+    ``WD_<CLIENT_VERSION>`` rather than a false ``WD_3.99``; with no
+    software the file is byte-identical to before.
+    """
     lines = [
         f"CLIENT_VERSION={version}",
         "UPLOADS_WSPRNET_LINE_FORMAT_VERSION=1",
         "UPLOADS_WSPRDAEMON_SPOT_LINE_FORMAT_VERSION=3",
         "SIGNAL_LEVEL_UPLOAD=yes",
     ]
+    if software is not None:
+        lines += [f"CLIENT_SOFTWARE={software.name}",
+                  f"CLIENT_SOFTWARE_VERSION={software.version}"]
     return "\n".join(lines).encode() + b"\n"
 
 
@@ -469,7 +483,8 @@ def build_wsprdaemon_tar(
     """
     raw_buf = io.BytesIO()
     with tarfile.open(fileobj=raw_buf, mode="w:") as tf:
-        _tar_add_bytes(tf, "uploads_config.txt", _config_bytes(version))
+        _tar_add_bytes(tf, "uploads_config.txt",
+                       _config_bytes(version, station_software()))
         if client_info is not None:
             reporter_id, pubkey = client_info
             _tar_add_bytes(
@@ -1022,7 +1037,7 @@ def build_wsprdaemon_tar_from_records(
     )
     raw_buf = io.BytesIO()
     with tarfile.open(fileobj=raw_buf, mode="w:") as tf:
-        _tar_add_bytes(tf, "uploads_config.txt", _config_bytes(version),
+        _tar_add_bytes(tf, "uploads_config.txt", _config_bytes(version, station_software()),
                        mtime=fixed_mtime)
         if client_info is not None:
             reporter_id, pubkey = client_info
