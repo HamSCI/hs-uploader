@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -729,3 +729,120 @@ def test_persistent_missing_dead_letters(tmp_path):
     row = store._conn.execute("SELECT final_error FROM dead_letter").fetchone()
     assert row[0].startswith("psws listing: missing")
     assert fake.triggers == []
+
+
+# ---- reconcile: re-list stored deliveries, report only -----------------------
+
+
+def _sent(tmp_path, date="2026-08-11"):
+    """Send one zip with a store attached; return (transport, store, fake, zip)."""
+    z, rec = _zip_record(tmp_path, date=date)
+    t = _mag_transport()
+    t.delivery_log = store = _store(tmp_path)
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
+        assert _send(t, rec).kind == "acked"
+    return t, store, fake, z
+
+
+def test_reconcile_uses_stored_sizes_after_local_delete(tmp_path):
+    t, store, fake, z = _sent(tmp_path)
+    z.unlink()
+    with patch("subprocess.run", side_effect=fake):
+        got = t.reconcile(_ident())
+    assert [(d, v.verdict) for d, v in got] == [("OBS2026-08-11T00:00", "arrived")]
+    row = store.deliveries(t.name, "")[0]
+    assert row.check_verdict == "arrived"
+    assert re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", row.checked_at)
+
+
+def test_reconcile_reports_later_loss_without_resend(tmp_path):
+    t, store, fake, z = _sent(tmp_path)
+    fake.remote.clear()
+    before = len(fake.inputs)
+    with patch("subprocess.run", side_effect=fake):
+        got = t.reconcile(_ident())
+    assert [v.verdict for _d, v in got] == ["missing"]
+    assert store.deliveries(t.name, "")[0].check_verdict == "missing"
+    assert len(fake.inputs) == before + 1
+    body = fake.inputs[-1]
+    assert "put " not in body and "mkdir" not in body and "rename" not in body
+    assert 'ls -l "magData"' in body
+
+
+def test_reconcile_skips_older_than_days(tmp_path):
+    t, store, fake, z = _sent(tmp_path)
+    later = datetime.now(timezone.utc) + timedelta(days=30)
+    before = len(fake.inputs)
+    checked = store.deliveries(t.name, "")[0].checked_at
+    with patch("subprocess.run", side_effect=fake):
+        assert t.reconcile(_ident(), days=7, now=later) == []
+    assert len(fake.inputs) == before
+    assert store.deliveries(t.name, "")[0].checked_at == checked
+
+
+def test_reconcile_without_store_or_on_v3_does_nothing(tmp_path):
+    from test_watermark_sqlite import _make_v3
+    t = _mag_transport()
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
+        assert t.reconcile(_ident()) == []
+        t.delivery_log = store = _store(tmp_path)
+        _make_v3(store)
+        assert t.reconcile(_ident()) == []
+    assert fake.inputs == []
+
+
+def test_reconcile_session_failure_records_nothing(tmp_path):
+    t, store, fake, z = _sent(tmp_path)
+    fake.fail_call = len(fake.inputs) + 1
+    fake.remote.clear()  # a recorded check would now read missing
+    with patch("subprocess.run", side_effect=fake):
+        assert t.reconcile(_ident()) == []
+    assert store.deliveries(t.name, "")[0].check_verdict == "arrived"
+
+
+def test_reconcile_lists_each_dir_once_in_one_session(tmp_path):
+    t = _mag_transport()
+    t.delivery_log = store = _store(tmp_path)
+    for d in ("2026-08-10", "2026-08-11"):
+        store.record_delivery(
+            pipeline=t.name, dataset=f"OBS{d}T00:00", dest_id=t.name,
+            files=[(f"magData/OBS{d}T00:00.zip", 4)],
+            sent_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            verdict="arrived")
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
+        got = t.reconcile(_ident())
+    assert len(fake.inputs) == 1
+    assert fake.inputs[0].splitlines().count('ls -l "magData"') == 1
+    assert [v.verdict for _d, v in got] == ["missing", "missing"]
+
+
+def test_ship_runs_reconcile_after_ack(tmp_path):
+    t, store, fake, z = _sent(tmp_path)
+    assert len(fake.inputs) == 3
+    assert fake.inputs[2].splitlines() == ['ls -l "magData"', "quit"]
+    assert store.deliveries(t.name, "")[0].check_verdict == "arrived"
+
+
+def test_ship_runs_reconcile_after_ack_and_ignores_its_failure(tmp_path):
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    t.delivery_log = store = _store(tmp_path)
+    fake = FakeSftp(fail_call=3)
+    with patch("subprocess.run", side_effect=fake):
+        outcome = _send(t, rec)
+    assert outcome.kind == "acked"
+    assert len(fake.inputs) == 3
+    assert len(fake.triggers) == 1
+    assert store.deliveries(t.name, "")[0].check_verdict == ""
+
+
+def test_ship_ignores_a_reconcile_that_raises(tmp_path):
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    t.delivery_log = _store(tmp_path)
+    t.reconcile = MagicMock(side_effect=RuntimeError("boom"))
+    with patch("subprocess.run", side_effect=FakeSftp()):
+        assert _send(t, rec).kind == "acked"

@@ -204,6 +204,18 @@ def _build_parser() -> argparse.ArgumentParser:
                               "$HS_UPLOADER_STATE_DIR/carry-over-v1.done)")
     sp_mark.set_defaults(func=None)
 
+    sp_rec = sub.add_parser(
+        "reconcile",
+        help="Re-list recent PSWS sends and record whether each dataset "
+             "is still on the server.  Reports only; exit 1 if any reads "
+             "missing or short.",
+    )
+    sp_rec.add_argument("--days", type=int, default=7)
+    sp_rec.add_argument("--pipeline", default=None,
+                        help="only this pipeline (manifest name)")
+    sp_rec.add_argument("--manifest", default=_REAL_MANIFEST)
+    sp_rec.set_defaults(func=_cmd_reconcile)
+
     sp_serve = sub.add_parser(
         "serve",
         help="Run the host uploader daemon — every outbound pipeline in the "
@@ -628,6 +640,32 @@ def _cmd_status(args, store: SqliteWatermarkStore) -> int:
             print(f"  pipeline {p['name']} ({p.get('client') or '?'}) "
                   f"REFUSED: {p['refused_reason']}")
     return 0
+
+
+def _cmd_reconcile(args, store: SqliteWatermarkStore) -> int:
+    from .daemon import build_layout
+    from .pipelines_d import load_layout
+    from .transports.psws_magnetometer import PswsDatasetSftp
+
+    try:
+        pipes, _refused = build_layout(load_layout(args.manifest),
+                                       watermark=store)
+    except Exception as exc:  # noqa: BLE001 -- report it, exit 2
+        print(f"hs-uploader: cannot read {args.manifest}: {exc}",
+              file=sys.stderr)
+        return 2
+    psws = [p for p in pipes if isinstance(p.transport, PswsDatasetSftp)
+            and args.pipeline in (None, p.name)]
+    if not psws:
+        print("hs-uploader reconcile: no PSWS pipeline to check")
+        return 0
+    bad = False
+    for p in psws:
+        for dataset, result in p.transport.reconcile(p.identity,
+                                                     days=args.days):
+            print(f"{p.name} {dataset} {result.verdict} {result.reason()}")
+            bad = bad or result.verdict != "arrived"
+    return 1 if bad else 0
 
 
 def _cmd_peek(args, store: SqliteWatermarkStore) -> int:

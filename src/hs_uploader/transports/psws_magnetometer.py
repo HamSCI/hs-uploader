@@ -50,6 +50,11 @@ the trigger directory.  A missing or short file returns ``retry_later``
 and no trigger exists, so PSWS never ingests a partial dataset.  sftp rc 0
 alone no longer counts as delivered.
 
+After a successful trigger, ``reconcile`` runs a third, listing-only session
+over the last seven days of recorded sends and stores a check verdict per
+dataset.  It reports only: it never re-sends and never re-triggers.
+``hs-uploader reconcile`` runs the same check on demand.
+
 The trigger directory itself is never read back.  The PSWS server
 *consumes* the trigger dir on ingest, so an ``ls -d <trigger>`` after the
 upload is racy and yields false "verification failed" negatives (the bug
@@ -63,12 +68,12 @@ import logging
 import os
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Sequence
 
 from ..core import BatchPolicy, Outcome, RecordBatch
-from .psws_listing import compare, parse_ls_l, remote_dirs
+from .psws_listing import ListingVerdict, compare, parse_ls_l, remote_dirs
 
 logger = logging.getLogger(__name__)
 
@@ -313,8 +318,7 @@ class PswsMagnetometerSftp:
         # Session 1 ends with a listing of every directory we sent into.
         # A top-level dir is "", listed with a bare ``ls -l``.
         dirs = remote_dirs(planned)
-        for d in dirs:
-            batch_lines.append(f'ls -l "{d}"' if d else "ls -l")
+        batch_lines += self._ls_lines(dirs)
         batch_lines.append("quit")
         batch_input = ("\n".join(batch_lines) + "\n").encode()
 
@@ -360,6 +364,15 @@ class PswsMagnetometerSftp:
                     "PswsDatasetSftp: uploaded %s -> %s@%s (trigger=%s)",
                     dataset_name, user, self.host, trigger,
                 )
+                # Report-only re-check of recent sends.  Nothing it does
+                # reaches the outcome: the data is acked and triggered.
+                try:
+                    self.reconcile(identity)
+                except Exception:
+                    logger.warning(
+                        "PswsDatasetSftp: reconcile after %s failed",
+                        dataset_name, exc_info=True,
+                    )
                 return Outcome.acked()
 
         # rc != 0 -- log + retry_later.  We don't try to distinguish
@@ -372,6 +385,58 @@ class PswsMagnetometerSftp:
             rc, dataset_name, detail,
         )
         return Outcome.retry_later(f"sftp rc={rc}: {detail}")
+
+    @staticmethod
+    def _ls_lines(dirs: Sequence[str]) -> list[str]:
+        """``ls -l`` batch lines; the top-level dir ``""`` takes a bare ``ls -l``."""
+        return [f'ls -l "{d}"' if d else "ls -l" for d in dirs]
+
+    def reconcile(
+        self, identity, *, days: int = 7, now: Optional[datetime] = None
+    ) -> list[tuple[str, ListingVerdict]]:
+        """Re-list the last ``days`` days of sends and record a check verdict.
+
+        One sftp session lists every distinct directory of the stored
+        deliveries; each dataset's stored (path, size) list is compared
+        with that listing.  Reports only: it sends nothing, creates no
+        trigger and changes no send's outcome.  Returns [] when there is no
+        store, the store is below version 4, nothing was sent in the window,
+        or the session fails (nothing is recorded then).
+        """
+        log = self.delivery_log
+        if log is None or not getattr(log, "supports_deliveries", False):
+            return []
+        now = now or datetime.now(timezone.utc)
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        pipeline = self.delivery_pipeline or self.name
+        rows = log.deliveries(
+            pipeline, (now - timedelta(days=days)).astimezone(timezone.utc).strftime(fmt)
+        )
+        if not rows:
+            return []
+        dirs = sorted({d for row in rows for d in remote_dirs(row.files)})
+        batch_input = (
+            "\n".join(self._ls_lines(dirs) + ["quit"]) + "\n"
+        ).encode()
+        user = self._sftp_user(identity)
+        rc, output = self._run_sftp(user, self._ssh_key(identity), batch_input)
+        if rc != 0:
+            logger.warning(
+                "PswsDatasetSftp: reconcile listing rc=%d: %s",
+                rc, _diagnose(output),
+            )
+            return []
+        seen = parse_ls_l(output)
+        checked_at = now.astimezone(timezone.utc).strftime(fmt)
+        results: list[tuple[str, ListingVerdict]] = []
+        for row in rows:
+            result = compare(row.files, seen, remote_dirs(row.files))
+            log.record_check(
+                pipeline=pipeline, dataset=row.dataset, checked_at=checked_at,
+                check_verdict=result.verdict, detail=result.reason(),
+            )
+            results.append((row.dataset, result))
+        return results
 
     def _plan(
         self, dataset_path: Path, dataset_name: str

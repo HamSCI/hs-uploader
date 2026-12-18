@@ -381,3 +381,61 @@ def test_sink_status_manifest_read_failure_exits_2(tmp_path, capsys):
     assert _json.loads(cap.out)["schema"] == 1
     assert f"cannot read {m}" in cap.err
     assert main(["sink", "status", "--manifest", str(m)]) == 2
+
+
+# ---- reconcile ---------------------------------------------------------------
+
+
+def _psws_manifest(tmp_path: Path) -> Path:
+    m = tmp_path / "pipelines.toml"
+    m.write_text(
+        '[identity]\nstation_id = "S000082"\n\n'
+        '[[pipeline]]\nname = "mag-psws"\n'
+        f'[pipeline.source]\ntype = "filetree"\nroot = "{tmp_path}"\n'
+        'pattern = "*.zip"\ntable = "mag.daily_zip"\n'
+        '[pipeline.transport]\ntype = "psws_dataset"\ninstrument_id = "372"\n'
+        'remote_path = "magData"\ntrigger_path = ""\n'
+    )
+    return m
+
+
+def _reconcile_run(tmp_path, listed: bool):
+    import sys
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_transport_psws_magnetometer import FakeSftp
+    db = tmp_path / "wm.db"
+    store = SqliteWatermarkStore(db)
+    store.record_delivery(
+        pipeline="mag-psws", dataset="OBS2026-08-11T00:00", dest_id="d",
+        files=[("magData/OBS2026-08-11T00:00.zip", 4)],
+        sent_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        verdict="arrived")
+    store.close()
+    fake = FakeSftp()
+    if listed:
+        fake.remote["magData/OBS2026-08-11T00:00.zip"] = 4
+    man = _psws_manifest(tmp_path)
+    with patch("subprocess.run", side_effect=fake):
+        rc = main(["--state", str(db), "reconcile", "--manifest", str(man)])
+    return rc
+
+
+def test_cli_reconcile_exit_code(tmp_path, capsys):
+    assert _reconcile_run(tmp_path, listed=False) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("mag-psws OBS2026-08-11T00:00 missing ")
+    d = tmp_path / "ok"
+    d.mkdir()
+    assert _reconcile_run(d, listed=True) == 0
+    assert "mag-psws OBS2026-08-11T00:00 arrived " in capsys.readouterr().out
+
+
+def test_cli_reconcile_without_psws_pipeline(tmp_path, capsys):
+    man = tmp_path / "pipelines.toml"
+    man.write_text("[identity]\nstation_id = \"S000082\"\n")
+    rc = main(["--state", str(tmp_path / "wm.db"), "reconcile",
+               "--manifest", str(man)])
+    assert rc == 0
+    assert "no PSWS pipeline" in capsys.readouterr().out
