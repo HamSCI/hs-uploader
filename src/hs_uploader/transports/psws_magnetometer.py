@@ -193,6 +193,7 @@ class PswsMagnetometerSftp:
         table: str = TABLE,
         connect_timeout_sec: int = 10,
         xfer_timeout_sec: int = 3600,
+        reconcile_timeout_sec: int = 300,
         bandwidth_limit_kbps: Optional[int] = None,
         dry_run: bool = False,
         name: Optional[str] = None,
@@ -214,6 +215,9 @@ class PswsMagnetometerSftp:
         self.ACCEPTS = {table: [1]}
         self.connect_timeout_sec = connect_timeout_sec
         self.xfer_timeout_sec = xfer_timeout_sec
+        # The listing-only reconcile session runs on the daemon's main loop,
+        # so a hung one must not hold it for xfer_timeout_sec.
+        self.reconcile_timeout_sec = reconcile_timeout_sec
         self.bandwidth_limit_kbps = bandwidth_limit_kbps
         self.dry_run = dry_run
         self.name = name or f"psws-sftp:{host}:{instrument_id}"
@@ -446,7 +450,10 @@ class PswsMagnetometerSftp:
             "\n".join(self._ls_lines(dirs, tolerant=True) + ["quit"]) + "\n"
         ).encode()
         user = self._sftp_user(identity)
-        rc, output = self._run_sftp(user, self._ssh_key(identity), batch_input)
+        rc, output = self._run_sftp(
+            user, self._ssh_key(identity), batch_input,
+            timeout=self.reconcile_timeout_sec,
+        )
         if rc != 0:
             self.last_reconcile_error = _diagnose(output)
             logger.warning(
@@ -557,7 +564,10 @@ class PswsMagnetometerSftp:
         user: str,
         ssh_key: Optional[str],
         batch_input: bytes,
+        timeout: Optional[float] = None,
     ) -> tuple[int, str]:
+        if timeout is None:
+            timeout = self.xfer_timeout_sec
         cmd = [
             "sftp",
             "-b", "-",
@@ -572,6 +582,9 @@ class PswsMagnetometerSftp:
             "-o", "LogLevel=ERROR",
             "-o", "BatchMode=yes",
             "-o", f"ConnectTimeout={self.connect_timeout_sec}",
+            # A dead link shows within ~45 s instead of hanging to timeout.
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
             "-o", "StrictHostKeyChecking=accept-new",
         ]
         if ssh_key:
@@ -585,12 +598,12 @@ class PswsMagnetometerSftp:
                 cmd,
                 input=batch_input,
                 capture_output=True,
-                timeout=self.xfer_timeout_sec,
+                timeout=timeout,
             )
             output = (result.stdout + result.stderr).decode(errors="replace")
             return result.returncode, output
         except subprocess.TimeoutExpired:
-            return 1, f"sftp timed out after {self.xfer_timeout_sec}s"
+            return 1, f"sftp timed out after {timeout}s"
         except FileNotFoundError:
             return 1, "sftp binary not found on PATH"
 

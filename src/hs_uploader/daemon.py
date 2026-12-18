@@ -897,7 +897,9 @@ RECONCILE_EVERY = timedelta(hours=24)
 
 
 def reconcile_tick(pipes: list[Pipeline], last_run: dict,
-                   now: Optional[datetime] = None) -> list[str]:
+                   now: Optional[datetime] = None,
+                   may_send: Optional[Callable[[Pipeline], bool]] = None,
+                   ) -> list[str]:
     """Run each PSWS pipeline's report-only reconcile when it is due.
 
     Ruling R13: the after-send re-check is the daemon's tick, not part of
@@ -906,7 +908,10 @@ def reconcile_tick(pipes: list[Pipeline], last_run: dict,
     24 h or more back.  ``last_run`` (pipeline name -> datetime) lives in
     memory only, so a restart may run it once early.  A failure, raised or
     a failed listing, is logged and still counts as the day's run.  Returns
-    the names it ran.
+    the names it ran.  ``may_send`` is the uploader's own send decision
+    (sink off or fill, a closed link gate): a pipeline it holds is skipped
+    before any sftp call, with no run time recorded, so it runs once
+    released.
     """
     from .transports.psws_magnetometer import PswsDatasetSftp
 
@@ -917,6 +922,8 @@ def reconcile_tick(pipes: list[Pipeline], last_run: dict,
             continue
         prev = last_run.get(p.name)
         if prev is not None and now - prev < RECONCILE_EVERY:
+            continue
+        if may_send is not None and not may_send(p):
             continue
         try:
             if p.watermark.deliverable_count(p.name) > 0:
@@ -1123,7 +1130,8 @@ def run(manifest_path: str | Path = _DEFAULT_MANIFEST,
         # After the pump has recorded its acks: the daily, report-only
         # re-check of each PSWS pipeline (ruling R13).
         try:
-            reconcile_tick(uploader.pipelines, reconciled)
+            reconcile_tick(uploader.pipelines, reconciled,
+                           may_send=uploader.may_send)
         except Exception:
             logger.exception("daemon: reconcile tick failed")
 

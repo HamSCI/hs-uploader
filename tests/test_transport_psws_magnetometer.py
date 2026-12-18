@@ -991,3 +991,45 @@ def test_mkdirs_derive_from_the_plan_not_a_second_walk(tmp_path):
     for d in mk:
         assert any(p == d or p.startswith(d + "/") for p in puts)
     assert all(posixpath.dirname(p) in mk for p in puts)
+
+
+# ---- bounded sessions ----------------------------------------------------------
+
+
+def test_reconcile_session_is_bounded_by_reconcile_timeout(tmp_path):
+    t, store, fake, z = _sent(tmp_path)
+    assert t.reconcile_timeout_sec == 300
+    with patch("subprocess.run", side_effect=fake) as run_mock:
+        t.reconcile(_ident())
+    assert run_mock.call_args.kwargs["timeout"] == 300
+
+
+def test_upload_session_keeps_xfer_timeout(tmp_path):
+    z, rec = _zip_record(tmp_path)
+    t = PswsMagnetometerSftp(instrument_id="RM3100", xfer_timeout_sec=1234,
+                             reconcile_timeout_sec=7)
+    with patch("subprocess.run", side_effect=FakeSftp()) as run_mock:
+        _send(t, rec)
+    assert {c.kwargs["timeout"] for c in run_mock.call_args_list} == {1234}
+
+
+def test_sftp_argv_carries_server_alive_options(tmp_path):
+    z, rec = _zip_record(tmp_path)
+    t = PswsMagnetometerSftp(instrument_id="RM3100")
+    with patch("subprocess.run", side_effect=FakeSftp()) as run_mock:
+        _send(t, rec)
+    for c in run_mock.call_args_list:
+        argv = c.args[0]
+        assert "ServerAliveInterval=15" in argv
+        assert "ServerAliveCountMax=3" in argv
+
+
+def test_reconcile_timeout_returns_none_and_records_nothing(tmp_path):
+    import subprocess
+    t, store, fake, z = _sent(tmp_path)
+    with patch("subprocess.run",
+               side_effect=subprocess.TimeoutExpired("sftp", 300)):
+        assert t.reconcile(_ident()) is None
+    assert "timed out" in t.last_reconcile_error
+    row = store.deliveries(t.name, "")[0]
+    assert not row.check_verdict

@@ -277,3 +277,28 @@ def test_reconcile_tick_logs_failures_and_never_raises(tmp_path, caplog):
     # a failure still counts as the day's run: no retry storm
     assert daemon.reconcile_tick([boom, dark], last,
                                  now=T0 + timedelta(hours=1)) == []
+
+
+def test_reconcile_tick_skips_a_held_pipeline_until_released(tmp_path):
+    wm = SqliteWatermarkStore(":memory:")
+    p = _psws_pipe(tmp_path, wm)
+    held = {"on": True}
+    last: dict = {}
+    may = lambda pipe: not held["on"]  # noqa: E731
+    assert daemon.reconcile_tick([p], last, now=T0, may_send=may) == []
+    p.transport.reconcile.assert_not_called()
+    assert last == {}  # no run time recorded
+    held["on"] = False
+    assert daemon.reconcile_tick([p], last, now=T0 + timedelta(hours=1),
+                                 may_send=may) == [p.name]
+    assert p.transport.reconcile.call_count == 1
+
+
+def test_uploader_may_send_uses_its_gate(tmp_path):
+    from hs_uploader.core import Uploader
+    wm = SqliteWatermarkStore(":memory:")
+    p = _psws_pipe(tmp_path, wm)
+    assert Uploader([p]).may_send(p) is True
+    assert Uploader([p], gate=lambda pipe: False).may_send(p) is False
+    def boom(pipe): raise RuntimeError("x")
+    assert Uploader([p], gate=boom).may_send(p) is False  # fail closed

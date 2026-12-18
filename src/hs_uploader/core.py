@@ -435,6 +435,10 @@ class Uploader:
         results = [f.result() for f in futures]
         return any(results)
 
+    def may_send(self, pipe: "Pipeline") -> bool:
+        """Public form of the send decision, for callers outside the pump."""
+        return self._may_send(pipe)
+
     def _may_send(self, pipe: "Pipeline") -> bool:
         """Ask the gate; a gate that raises holds (fail closed).
 
