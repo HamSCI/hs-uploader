@@ -567,7 +567,7 @@ def test_arrival_confirmed_through_is_none_without_arrivals(tmp_path):
     # A send-time missing was never handed off: retries and dead letters
     # report it, not "unconfirmed".
     assert arr == {"kind": "listing", "confirmed_through": None,
-                   "unconfirmed": []}
+                   "unconfirmed": [], "unconfirmed_count": 0}
 
 
 def test_arrival_unconfirmed_means_lost_after_handoff(tmp_path):
@@ -621,7 +621,8 @@ def test_summarize_sent_then_missing_is_unconfirmed(tmp_path):
                        checked_at="2026-12-05T00:00:00Z", check_verdict=v)
     s.close()
     arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
-    assert arr["kind"] == "listing"
+    # verdict "sent" marks a receipt-backed (wsprdaemon) pipeline
+    assert arr["kind"] == "receipt"
     assert arr["unconfirmed"] == ["d-corrupt", "d-missing"]
     assert arr["confirmed_through"] is None
 
@@ -634,8 +635,8 @@ def test_summarize_sent_then_arrived_confirms_through(tmp_path):
                    checked_at="2026-12-05T00:00:00Z", check_verdict="arrived")
     s.close()
     arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
-    assert arr == {"kind": "listing", "confirmed_through": "2026-12-02",
-                   "unconfirmed": []}
+    assert arr == {"kind": "receipt", "confirmed_through": "2026-12-02",
+                   "unconfirmed": [], "unconfirmed_count": 0}
 
 
 def test_summarize_unchecked_sent_is_not_lost(tmp_path):
@@ -714,3 +715,91 @@ def test_arrival_absent_on_v3_store(tmp_path):
     assert out["readable"] is True
     assert out["pipelines"]
     assert all("arrival" not in p for p in out["pipelines"])
+
+
+# ---- final review: receipt kind (H1/H2), bounded reads (H3) ----
+
+def test_receipt_pipeline_never_checked_reads_none(tmp_path):
+    # Until the gateways publish receipts no check is ever recorded
+    # (unknown is not recorded): the arrival is not checkable yet.
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db, ("wd",))
+    _deliver(s, "AC0G_B1_261203_1200.tbz", "2026-12-03T12:00:00Z", "sent",
+             pipeline="wd")
+    _deliver(s, "AC0G_B1_261203_1202.tbz", "2026-12-03T12:02:00Z", "sent",
+             pipeline="wd")
+    s.close()
+    assert _arr_pipe(summarize(db, now=NOW), "wd")["arrival"] == {"kind": "none"}
+
+
+def test_receipt_pipeline_once_checked_reads_receipt(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db, ("wd", "psws"))
+    a, b = "AC0G_B1_261203_1200.tbz", "AC0G_B1_261203_1202.tbz"
+    _deliver(s, a, "2026-12-03T12:00:00Z", "sent", pipeline="wd")
+    _deliver(s, b, "2026-12-03T12:02:00Z", "sent", pipeline="wd")
+    s.record_check(pipeline="wd", dataset=a,
+                   checked_at="2026-12-05T00:00:00Z", check_verdict="arrived")
+    s.record_check(pipeline="wd", dataset=b,
+                   checked_at="2026-12-05T00:00:00Z", check_verdict="missing")
+    _deliver(s, "d1", "2026-12-03T00:00:00Z", "arrived")
+    s.close()
+    out = summarize(db, now=NOW)
+    assert _arr_pipe(out, "wd")["arrival"] == {
+        "kind": "receipt", "confirmed_through": a,
+        "unconfirmed": [b], "unconfirmed_count": 1}
+    assert _arr_pipe(out, "psws")["arrival"]["kind"] == "listing"
+
+
+def test_unconfirmed_capped_at_20_newest_with_full_count(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    names = [f"d{i:02d}" for i in range(25)]
+    for i, n in enumerate(names):
+        _deliver(s, n, f"2026-12-03T00:{i:02d}:00Z", "arrived")
+        s.record_check(pipeline="psws", dataset=n,
+                       checked_at="2026-12-05T00:00:00Z",
+                       check_verdict="missing")
+    s.close()
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
+    assert arr["unconfirmed_count"] == 25
+    assert arr["unconfirmed"] == names[5:]  # the newest 20, oldest first
+
+
+def test_confirmed_through_reaches_rows_outside_the_window(tmp_path):
+    # The window bounds what summarize reads row by row; confirmed_through
+    # still names the greatest arrived dataset of every row kept.
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    _deliver(s, "OBS2026-11-01", "2026-11-02T00:00:00Z", "arrived")
+    _deliver(s, "OBS2026-11-02", "2026-11-03T00:00:00Z", "missing")
+    s.record_check(pipeline="psws", dataset="OBS2026-11-02",
+                   checked_at="2026-11-04T00:00:00Z", check_verdict="arrived")
+    _deliver(s, "OBS2026-12-01", "2026-12-02T00:00:00Z", "arrived")
+    s.record_check(pipeline="psws", dataset="OBS2026-12-01",
+                   checked_at="2026-12-04T00:00:00Z", check_verdict="missing")
+    s.close()
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
+    assert arr == {"kind": "listing", "confirmed_through": "OBS2026-11-02",
+                   "unconfirmed": ["OBS2026-12-01"], "unconfirmed_count": 1}
+
+
+def test_listing_kind_kept_when_every_row_lies_outside_the_window(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    _deliver(s, "d1", "2026-10-01T00:00:00Z", "missing")
+    s.close()
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
+    assert arr == {"kind": "listing", "confirmed_through": None,
+                   "unconfirmed": [], "unconfirmed_count": 0}
+
+
+def test_unreadable_sent_at_still_counts_as_recent(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    _deliver(s, "d1", "garbage", "arrived")
+    s.record_check(pipeline="psws", dataset="d1",
+                   checked_at="2026-12-05T00:00:00Z", check_verdict="missing")
+    s.close()
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
+    assert arr["unconfirmed"] == ["d1"]

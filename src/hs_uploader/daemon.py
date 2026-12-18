@@ -894,6 +894,9 @@ def _needs_wake(pipes: list[Pipeline]) -> bool:
 
 
 RECONCILE_EVERY = timedelta(hours=24)
+# deliveries grows ~720 rows a day per wsprdaemon pipeline; the reconcile
+# reads 7 days back and summarize 7, so 30 days keeps ample history.
+DELIVERIES_KEEP = timedelta(days=30)
 
 
 def reconcile_tick(pipes: list[Pipeline], last_run: dict,
@@ -911,7 +914,9 @@ def reconcile_tick(pipes: list[Pipeline], last_run: dict,
     the names it ran.  ``may_send`` is the uploader's own send decision
     (sink off or fill, a closed link gate): a pipeline it holds is skipped
     before any sftp call, with no run time recorded, so it runs once
-    released.
+    released.  Before each run it prunes ``deliveries`` rows sent more than
+    ``DELIVERIES_KEEP`` (30 days) back; a prune failure is logged and the
+    reconcile still runs.
     """
     from .transports.psws_magnetometer import PswsDatasetSftp
     from .transports.wsprdaemon import WsprdaemonTarFtp, WsprdaemonTarSftp
@@ -938,6 +943,14 @@ def reconcile_tick(pipes: list[Pipeline], last_run: dict,
             continue
         last_run[p.name] = now
         ran.append(p.name)
+        prune = getattr(p.watermark, "prune_deliveries", None)
+        try:
+            if prune is not None:
+                prune((now - DELIVERIES_KEEP).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        except Exception:
+            logger.warning("daemon: prune of old deliveries rows failed "
+                           "before the reconcile of %s", p.name,
+                           exc_info=True)
         try:
             got = p.transport.reconcile(p.identity)
         except Exception:

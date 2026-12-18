@@ -660,18 +660,36 @@ class SqliteWatermarkStore:
         checked_at: str,
         check_verdict: str,
         detail: str = "",
+        sha256: str = "",
     ) -> None:
         """Record the later check of one delivery.  A non-empty ``detail``
-        replaces the stored one.  Writes nothing below version 4."""
+        replaces the stored one.  A non-empty ``sha256`` limits the update
+        to the send of that content, so a same-name resend recorded since
+        the check began keeps no verdict it did not earn.  Writes nothing
+        below version 4."""
         if not self._v4:
             return
+        sql = ("UPDATE deliveries SET checked_at=?, check_verdict=?, "
+               "detail=CASE WHEN ?='' THEN detail ELSE ? END "
+               "WHERE pipeline=? AND dataset=?")
+        args: tuple = (checked_at, check_verdict, detail, detail, pipeline,
+                       dataset)
+        if sha256 and self._v5:
+            sql += " AND sha256=?"
+            args += (sha256,)
         with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE deliveries SET checked_at=?, check_verdict=?, "
-                "detail=CASE WHEN ?='' THEN detail ELSE ? END "
-                "WHERE pipeline=? AND dataset=?",
-                (checked_at, check_verdict, detail, detail, pipeline, dataset),
-            )
+            self._conn.execute(sql, args)
+
+    def prune_deliveries(self, older_than: str) -> int:
+        """Delete deliveries rows sent before ``older_than`` (an ISO UTC
+        string, compared as text); return how many went.  Writes nothing
+        below version 4."""
+        if not self._v4:
+            return 0
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM deliveries WHERE sent_at < ?", (older_than,))
+        return cur.rowcount
 
     def deliveries(self, pipeline: str, since: str) -> "list[Delivery]":
         """Deliveries of ``pipeline`` sent at or after ``since``, oldest

@@ -269,3 +269,38 @@ def test_v3_store_skips_new_writes(tmp_path):
     row = store.recent_attempts(1)[0]
     assert row["pipeline"] == "p" and row["client"] == "c"
     assert "sha256" not in row.keys()
+
+
+def test_prune_deliveries_deletes_rows_sent_before_cutoff(tmp_path):
+    store = SqliteWatermarkStore(tmp_path / "wm.db")
+    for ds, at in (("old", "2026-11-01T00:00:00Z"),
+                   ("edge", "2026-11-18T00:00:00Z"),
+                   ("new", "2026-12-17T00:00:00Z")):
+        store.record_delivery(pipeline="p", dataset=ds, dest_id="gw1",
+                              files=[("/f", 1)], sent_at=at, verdict="sent")
+    assert store.prune_deliveries("2026-11-18T00:00:00Z") == 1
+    assert [d.dataset for d in store.deliveries("p", "")] == ["edge", "new"]
+    assert store.prune_deliveries("2026-11-18T00:00:00Z") == 0
+
+
+def test_prune_deliveries_below_v4_writes_nothing(tmp_path):
+    store = SqliteWatermarkStore(tmp_path / "wm.db")
+    _make_v3(store)
+    assert store.prune_deliveries("2027-01-01T00:00:00Z") == 0
+
+
+def test_record_check_with_sha_skips_a_resend_with_new_content(tmp_path):
+    store = SqliteWatermarkStore(tmp_path / "wm.db")
+    store.record_delivery(pipeline="p", dataset="a.tbz", dest_id="gw1",
+                          files=[("/a.tbz", 1)], sent_at="2026-12-17T00:00:00Z",
+                          verdict="sent", sha256="aa" * 32)
+    store.record_delivery(pipeline="p", dataset="a.tbz", dest_id="gw1",
+                          files=[("/a.tbz", 2)], sent_at="2026-12-17T01:00:00Z",
+                          verdict="sent", sha256="bb" * 32)
+    store.record_check(pipeline="p", dataset="a.tbz", checked_at="t",
+                       check_verdict="arrived", sha256="aa" * 32)
+    d = store.deliveries("p", "")[0]
+    assert (d.checked_at, d.check_verdict) == ("", "")
+    store.record_check(pipeline="p", dataset="a.tbz", checked_at="t",
+                       check_verdict="arrived", sha256="bb" * 32)
+    assert store.deliveries("p", "")[0].check_verdict == "arrived"

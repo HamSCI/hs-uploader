@@ -47,6 +47,9 @@ DEAD_LETTER_RECENT = timedelta(hours=24)
 # The reconcile re-lists the last 7 days of sends; a dataset lost after
 # handoff counts as unconfirmed only while it lies inside that window.
 ARRIVAL_WINDOW = timedelta(days=7)
+# At most this many unconfirmed datasets are named (the newest); the full
+# number rides in ``unconfirmed_count``.
+UNCONFIRMED_LIMIT = 20
 
 
 def _is_recent(ts: str, cutoff: datetime) -> bool:
@@ -117,20 +120,30 @@ def summarize(watermark_db_path: Union[str, Path],
     store can say whether its sends arrived:
 
     * ``{"kind": "listing", "confirmed_through": <dataset> | None,
-      "unconfirmed": [<dataset>, ...]}`` for a pipeline with ``deliveries``
-      rows.  The latest verdict of a row is ``check_verdict`` when
+      "unconfirmed": [<dataset>, ...], "unconfirmed_count": int}`` for a
+      PSWS pipeline with ``deliveries`` rows (no row's send verdict reads
+      ``sent``).  The latest verdict of a row is ``check_verdict`` when
       ``checked_at`` is set, else ``verdict``.  ``confirmed_through`` names
-      the greatest dataset NAME whose latest verdict reads ``arrived``
-      (names sort by date, so a late retry of an older day does not move it
-      back; None when no row does).  ``unconfirmed`` holds every dataset
-      lost after handoff (ruling R11): its send-time ``verdict`` read
-      ``arrived``, its latest check (``checked_at`` set) reads ``missing``
-      or ``short``, and its ``sent_at`` lies inside ``ARRIVAL_WINDOW`` (7
-      days, the reconcile's window) before ``now``.  Oldest ``sent_at``
-      first, without a limit.  A send-time ``missing`` or ``short`` never
-      appears: it was never handed off, and retries and dead letters
-      report it.
-    * ``{"kind": "none"}`` for a pipeline with no ``deliveries`` rows whose
+      the greatest dataset NAME whose latest verdict reads ``arrived``,
+      over every row the store keeps (names sort by date, so a late retry
+      of an older day does not move it back; None when no row does).
+      ``unconfirmed`` names datasets lost after handoff (ruling R11): its
+      send-time ``verdict`` read ``arrived`` or ``sent``, its latest check
+      (``checked_at`` set) reads ``missing``, ``short`` or ``corrupt``, and
+      its ``sent_at`` lies inside ``ARRIVAL_WINDOW`` (7 days, the
+      reconcile's window) before ``now``; an unreadable ``sent_at`` counts
+      as inside.  Oldest ``sent_at`` first, at most ``UNCONFIRMED_LIMIT``
+      (20), the newest; ``unconfirmed_count`` gives the full number.  A
+      send-time ``missing`` or ``short`` never appears: it was never
+      handed off, and retries and dead letters report it.
+    * ``{"kind": "receipt", ...}``, the same keys, for a wsprdaemon
+      pipeline whose sends are checked against gateway receipts (its rows'
+      send verdict reads ``sent``) once at least one check is recorded.
+      Its ``unconfirmed`` datasets read missing or corrupt at the gateway:
+      the handoff to the gateway failed.
+    * ``{"kind": "none"}`` for a receipt-backed pipeline with no check
+      recorded yet (the gateway publishes no receipts; ``unknown`` is never
+      recorded), or for a pipeline with no ``deliveries`` rows whose
       ``attempts`` carry a sha256 (tarball sends, no receipt log).
     * no key otherwise, including on a version-3 store (no ``deliveries``
       table, no ``attempts.sha256``); that never makes the summary unreadable.
@@ -226,9 +239,28 @@ def summarize(watermark_db_path: Union[str, Path],
                       "FROM last_send ORDER BY client, pipeline")]
             # Arrival (handoff checks): both sources are absent on a
             # version-3 store, which is a normal state, not an unreadable one.
+            # Row by row, read only the sends inside the window (by UTC
+            # day, refined below); a sent_at that is not a date always
+            # counts as recent.  The whole table is read only through
+            # one aggregate per pipeline.
+            win_day = ((now or datetime.now(timezone.utc)) - ARRIVAL_WINDOW
+                       ).strftime("%Y-%m-%d")
             delivery_rows = _optional_schema_rows(
                 conn, "SELECT pipeline, dataset, sent_at, verdict, "
-                      "checked_at, check_verdict FROM deliveries")
+                      "checked_at, check_verdict FROM deliveries "
+                      "WHERE checked_at != '' AND verdict IN ('arrived', 'sent') "
+                      "AND check_verdict IN ('missing', 'short', 'corrupt') "
+                      "AND (substr(sent_at, 1, 10) >= '" + win_day + "' "
+                      "OR sent_at NOT GLOB "
+                      "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*')")
+            delivery_summary = {r["pipeline"]: r for r in _optional_schema_rows(
+                conn, "SELECT pipeline, MAX(CASE WHEN "
+                      "(checked_at != '' AND check_verdict = 'arrived') OR "
+                      "(checked_at = '' AND verdict = 'arrived') "
+                      "THEN dataset END) AS confirmed, "
+                      "MAX(verdict = 'sent') AS receipt, "
+                      "MAX(checked_at != '') AS checked "
+                      "FROM deliveries GROUP BY pipeline")}
             sha_pipelines = {r["pipeline"] for r in _optional_schema_rows(
                 conn, "SELECT DISTINCT pipeline FROM attempts "
                       "WHERE sha256 != ''")}
@@ -272,23 +304,24 @@ def summarize(watermark_db_path: Union[str, Path],
     orphaned = sum(n for name, n in dead_letter_counts.items()
                    if name not in known) if known else 0
     window_start = (now or datetime.now(timezone.utc)) - ARRIVAL_WINDOW
-    listing: dict = {}
+    lost: dict = {}
     for row in delivery_rows:
-        latest = row["check_verdict"] if row["checked_at"] else row["verdict"]
-        lost = (row["verdict"] in ("arrived", "sent")
-                and bool(row["checked_at"])
-                and row["check_verdict"] in ("missing", "short", "corrupt")
-                and _is_recent(row["sent_at"], window_start))
-        listing.setdefault(row["pipeline"], []).append(
-            (row["sent_at"], row["dataset"], latest, lost))
+        if _is_recent(row["sent_at"], window_start):
+            lost.setdefault(row["pipeline"], []).append(
+                (row["sent_at"], row["dataset"]))
 
     def arrival(name: str) -> Optional[dict]:
-        rows = sorted(listing.get(name, ()))
-        if rows:
-            arrived = [d for _, d, v, _lost in rows if v == "arrived"]
-            return {"kind": "listing",
-                    "confirmed_through": max(arrived) if arrived else None,
-                    "unconfirmed": [d for _, d, _v, lost in rows if lost]}
+        summary = delivery_summary.get(name)
+        if summary is not None:
+            receipt = bool(summary["receipt"])
+            if receipt and not summary["checked"]:
+                # No check recorded yet: the gateway publishes no receipts.
+                return {"kind": "none"}
+            gone = [d for _, d in sorted(lost.get(name, ()))]
+            return {"kind": "receipt" if receipt else "listing",
+                    "confirmed_through": summary["confirmed"],
+                    "unconfirmed": gone[-UNCONFIRMED_LIMIT:],
+                    "unconfirmed_count": len(gone)}
         if name in sha_pipelines:
             return {"kind": "none"}
         return None

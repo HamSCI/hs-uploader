@@ -147,3 +147,62 @@ def test_late_send_needs_next_day_file_for_missing():
     assert judge(late, {}, {"2026-12-18", "2026-12-19"}, NOW)[0] == "missing"
     early = dlv(sent="2026-12-18T12:00:00Z")
     assert judge(early, {}, {"2026-12-18"}, NOW)[0] == "missing"
+
+
+# ---- final review: H5 (final verdicts not re-recorded), H6 (sha-guarded) ----
+
+
+def checked(ds, verdict, sha=SHA, sent="2026-12-18T12:00:00Z"):
+    return Delivery("p", ds, "gw1", [], sent, "sent", "",
+                    "2026-12-19T03:00:00Z", verdict, sha)
+
+
+def test_final_verdicts_are_not_refetched_or_rerecorded():
+    log = FakeLog([checked("a", "arrived", sent="2026-12-15T12:00:00Z"),
+                   checked("c", "corrupt", sha=SHB, sent="2026-12-16T12:00:00Z"),
+                   checked("m", "missing", sha="c" * 64)])
+    seen = []
+
+    def fetch(dest, days):
+        seen.append(days)
+        return {"2026-12-18": line(sha="c" * 64)}
+
+    out = reconcile_receipts(log, "p", fetch, now=NOW)
+    assert seen == [["2026-12-18", "2026-12-19"]]   # only m's days
+    assert [c["dataset"] for c in log.checks] == ["m"]
+    assert sorted(out) == [("a", "arrived"), ("c", "corrupt"), ("m", "arrived")]
+
+
+def test_only_final_rows_fetch_nothing():
+    log = FakeLog([checked("a", "arrived")])
+    called = []
+    out = reconcile_receipts(log, "p", lambda *a: called.append(a), now=NOW)
+    assert called == [] and log.checks == []
+    assert out == [("a", "arrived")]
+
+
+def test_reconcile_passes_the_judged_sha():
+    log = FakeLog([dlv()])
+    reconcile_receipts(log, "p", lambda d, days: {"2026-12-18": line()}, now=NOW)
+    assert log.checks[0]["sha256"] == SHA
+
+
+def test_resend_between_judge_and_record_stays_unchecked(tmp_path):
+    from hs_uploader.watermark.sqlite import SqliteWatermarkStore
+    store = SqliteWatermarkStore(tmp_path / "wm.db")
+    store.record_delivery(pipeline="p", dataset="a.tbz", dest_id="gw1",
+                          files=[("/a.tbz", 10)], sent_at="2026-12-18T12:00:00Z",
+                          verdict="sent", sha256=SHA)
+
+    def fetch(dest, days):
+        # a same-name resend with new content lands while we judge
+        store.record_delivery(pipeline="p", dataset="a.tbz", dest_id="gw1",
+                              files=[("/a.tbz", 11)],
+                              sent_at="2026-12-18T12:30:00Z",
+                              verdict="sent", sha256=SHB)
+        return {"2026-12-18": line()}
+
+    reconcile_receipts(store, "p", fetch, now=NOW)
+    d = store.deliveries("p", "")[0]
+    assert d.sha256 == SHB
+    assert (d.checked_at, d.check_verdict) == ("", "")

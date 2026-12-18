@@ -19,6 +19,8 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MISSING_GRACE = timedelta(hours=1)
 # A send at or after 23:55:00Z may have its receipt in the next day's file.
 LATE_SEND_SEC = 23 * 3600 + 55 * 60
+# A check that read one of these is never repeated for the same send.
+FINAL_VERDICTS = ("arrived", "corrupt")
 
 
 class Receipt(NamedTuple):
@@ -97,7 +99,10 @@ def reconcile_receipts(
 
     ``fetch(dest_id, day_list)`` returns day -> file text for the files it
     read, or None when the session failed.  Returns None only when every
-    server's fetch failed.
+    server's fetch failed.  A send already checked ``arrived`` or
+    ``corrupt`` is reported with that verdict but neither fetched nor
+    recorded again; a ``missing`` one is checked again.  Each check names
+    the sha256 it judged, so a same-name resend stays unchecked.
     """
     if log is None or not getattr(log, "supports_receipts", False):
         return []
@@ -106,18 +111,23 @@ def reconcile_receipts(
     if not rows:
         return []
     by_dest: dict[str, list[Delivery]] = {}
-    bad: list[tuple[str, str]] = []
+    early: list[tuple[str, str]] = []
     for row in rows:
+        # A final verdict stands until a resend clears it: report it, but
+        # fetch nothing for it and record nothing again.
+        if row.checked_at and row.check_verdict in FINAL_VERDICTS:
+            early.append((row.dataset, row.check_verdict))
+            continue
         try:
             receipt_days(row.sent_at)
         except ValueError:
-            bad.append((row.dataset, "unknown"))
+            early.append((row.dataset, "unknown"))
             continue
         by_dest.setdefault(row.dest_id, []).append(row)
     if not by_dest:
-        return bad
+        return early
     checked_at = now.strftime(_FMT)
-    results: list[tuple[str, str]] = list(bad)
+    results: list[tuple[str, str]] = list(early)
     any_ok = False
     for dest, group in by_dest.items():
         wanted = sorted({x for d in group for x in receipt_days(d.sent_at)})
@@ -137,6 +147,6 @@ def reconcile_receipts(
             if verdict != "unknown":
                 log.record_check(pipeline=pipeline, dataset=d.dataset,
                                  checked_at=checked_at, check_verdict=verdict,
-                                 detail=detail)
+                                 detail=detail, sha256=d.sha256)
             results.append((d.dataset, verdict))
     return results if any_ok else None

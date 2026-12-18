@@ -503,13 +503,36 @@ def _wd_reconcile(tmp_path, result, capsys):
 
 
 def test_cli_unknown_only_exits_0_and_says_no_receipts(tmp_path, capsys):
+    # Three sends over two UTC days: the line counts days, not sends.
+    from datetime import datetime, timedelta, timezone
+    from hs_uploader.watermark.sqlite import SqliteWatermarkStore
+    now = datetime.now(timezone.utc)
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    tars = ["AC0G_B1_261216_1200.tbz", "AC0G_B1_261216_1202.tbz",
+            "AC0G_B1_261217_1200.tbz"]
+    store = SqliteWatermarkStore(tmp_path / "wm.db")
+    for tar, at in zip(tars, (now - timedelta(hours=25),
+                              now - timedelta(hours=25, minutes=2),
+                              now - timedelta(hours=1))):
+        store.record_delivery(pipeline="wd", dataset=tar, dest_id="gw1",
+                              files=[("/f", 1)], sent_at=at.strftime(fmt),
+                              verdict="sent", sha256="aa" * 32)
+    store.close()
     rc, out = _wd_reconcile(
-        tmp_path, dict(return_value=[("2026-12-16", "unknown"),
-                                     ("2026-12-17", "unknown")]), capsys)
+        tmp_path, dict(return_value=[(t, "unknown") for t in tars]), capsys)
     assert rc == 0
-    assert "wd 2026-12-16 unknown" in out
-    assert "2 unknown" in out
+    assert "wd AC0G_B1_261216_1200.tbz unknown" in out
+    assert "3 unknown" in out
     assert "gateway publishes no receipts for 2 day(s)" in out
+
+
+def test_cli_unknown_without_send_times_counts_sends(tmp_path, capsys):
+    rc, out = _wd_reconcile(
+        tmp_path, dict(return_value=[("AC0G_B1_261216_1200.tbz", "unknown"),
+                                     ("AC0G_B1_261217_1200.tbz", "unknown")]),
+        capsys)
+    assert rc == 0
+    assert "gateway publishes no receipts for 2 send(s)" in out
 
 
 def test_cli_corrupt_exits_1(tmp_path, capsys):
@@ -529,4 +552,5 @@ def test_cli_fetch_failure_exits_2(tmp_path, capsys):
 
     rc, out = _wd_reconcile(tmp_path, dict(new=refuse), capsys)
     assert rc == 2
-    assert "wd listing failed: receipts fetch refused" in out
+    assert "wd receipts fetch failed: receipts fetch refused" in out
+    assert "listing failed" not in out

@@ -65,14 +65,29 @@ sudo -u hsupload hs-uploader reconcile [--days N] [--pipeline P]   # re-check re
 
 `reconcile` checks PSWS and wsprdaemon pipelines.  A PSWS pipeline is
 re-listed on the server.  A wsprdaemon pipeline is checked against the
-gateway's receipts, one verdict per day: `arrived`, `corrupt`, `missing`
-or `unknown`.  `unknown` means the gateway publishes no receipt for that
-day.  It never fails the run.  Exit 1 means a dataset reads missing,
-short or corrupt.  Exit 2 means a failed listing or receipts fetch.
+gateway's receipts, one verdict per tarball: `arrived`, `corrupt`,
+`missing` or `unknown`.  `unknown` means the gateway publishes no receipt
+for that day.  It is never recorded and never fails the run.  A tarball
+already checked `arrived` or `corrupt` keeps that verdict: it is not
+fetched or recorded again.  A check names the sha256 it judged, so a
+same-name resend stays unchecked.  Exit 1 means a dataset reads missing,
+short or corrupt.  Exit 2 means a failed listing (PSWS, "listing failed")
+or receipts fetch (wsprdaemon, "receipts fetch failed").  When every
+verdict reads `unknown`, the CLI counts the distinct UTC days those
+tarballs were sent ("N day(s)"), or the sends when a send time is missing.
 The daemon runs the same check once a day per pipeline.  It tests each
 pipeline's own transport, so an FTP fallback inside an SFTP transport is
-checked by its parent.  `backlog.summarize` reports `arrival` with
-`kind = "listing"` for both families.
+checked by its parent.  Before each run it deletes `deliveries` rows sent
+more than 30 days back (`prune_deliveries`); a prune error is logged and
+the check still runs.
+
+`backlog.summarize` reports `arrival` with `kind = "listing"` for PSWS
+pipelines and `kind = "receipt"` for wsprdaemon pipelines (rows whose send
+verdict reads `sent`).  A wsprdaemon pipeline reads `kind = "none"` until
+its first check is recorded.  Both kinds name at most 20 unconfirmed
+datasets (the newest) and give the full number in `unconfirmed_count`.
+Summarize reads deliveries row by row only inside the 7-day window;
+`confirmed_through` comes from one aggregate over every kept row.
 
 Clients store rows through `hs_uploader.sink.Writer` and build
 in-process senders from `hs_uploader`'s sources and transports.  The CLI
@@ -498,7 +513,9 @@ the ordered `MIGRATIONS`, and `migrate(path, *, check=False, ctx=MigrateContext(
   unless a pending migration 2 will do the copy itself.
 - Version 4 adds `attempts.artifact`, `sha256` and `server` (`TEXT NOT NULL
   DEFAULT ''`) and creates `deliveries`, keyed on `(pipeline, dataset)`.
-  Below version 4, `record_delivery` and `record_check` write nothing.
+  Below version 4, `record_delivery`, `record_check` and
+  `prune_deliveries` write nothing.  `record_check(sha256=...)` updates
+  only the row whose stored sha256 matches.
 - Version 5 adds `deliveries.sha256` (`TEXT NOT NULL DEFAULT ''`), the digest
   of what the pipeline sent.  No old row changes; old rows read back `''`.
   `SCHEMA_VERSION` is 5.  `supports_receipts` is true at 5 and above; below

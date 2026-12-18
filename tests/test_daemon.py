@@ -352,3 +352,29 @@ def test_uploader_may_send_uses_its_gate(tmp_path):
     assert Uploader([p], gate=lambda pipe: False).may_send(p) is False
     def boom(pipe): raise RuntimeError("x")
     assert Uploader([p], gate=boom).may_send(p) is False  # fail closed
+
+
+# ---- final review H3c: the tick prunes old deliveries rows ----
+
+
+def test_tick_prunes_deliveries_older_than_30_days(tmp_path):
+    wm = SqliteWatermarkStore(":memory:")
+    for ds, at in (("old.tbz", "2026-11-17T11:59:59Z"),
+                   ("kept.tbz", "2026-11-18T12:00:00Z")):
+        wm.record_delivery(pipeline="wd", dataset=ds, dest_id="gw1",
+                           files=[("/f", 1)], sent_at=at, verdict="sent")
+    p = _wd_pipe(tmp_path, wm)
+    assert daemon.reconcile_tick([p], {}, now=T0) == ["wd"]
+    assert [d.dataset for d in wm.deliveries("wd", "")] == ["kept.tbz"]
+    p.transport.reconcile.assert_called_once()
+
+
+def test_tick_prune_error_warns_and_reconcile_still_runs(tmp_path, caplog):
+    wm = SqliteWatermarkStore(":memory:")
+    p = _wd_pipe(tmp_path, wm)
+    wm.prune_deliveries = MagicMock(side_effect=RuntimeError("disk"))
+    with caplog.at_level("WARNING"):
+        assert daemon.reconcile_tick([p], {}, now=T0) == ["wd"]
+    assert "prune" in caplog.text
+    wm.prune_deliveries.assert_called_once_with("2026-11-18T12:00:00Z")
+    p.transport.reconcile.assert_called_once()

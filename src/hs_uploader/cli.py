@@ -81,7 +81,8 @@ check them.
 Exit status:
   0  every dataset reads arrived, or there was nothing to check
   1  a dataset reads missing, short or corrupt
-  2  the manifest could not be read, or a listing failed (reconcile error)
+  2  the manifest could not be read, or a listing failed (PSWS), or a
+     receipts fetch failed (wsprdaemon)
 
 An unknown verdict (no receipt published) does not change the exit status.
 """
@@ -672,6 +673,26 @@ def _cmd_status(args, store: SqliteWatermarkStore) -> int:
     return 0
 
 
+def _unknown_span(store, p, got, days: int) -> str:
+    """"N day(s)": the distinct UTC days on which the unknown datasets were
+    sent, read from ``deliveries``.  When a send time cannot be found,
+    "N send(s)" instead."""
+    from datetime import datetime, timedelta, timezone
+
+    names = {d for d, _v in got}
+    try:
+        since = (datetime.now(timezone.utc) - timedelta(days=days + 1)
+                 ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pipeline = getattr(p.transport, "delivery_pipeline", None) or p.name
+        sent = {d.dataset: d.sent_at for d in store.deliveries(pipeline, since)
+                if d.dataset in names}
+    except Exception:  # noqa: BLE001 -- fall back to counting sends
+        sent = {}
+    if names and set(sent) == names:
+        return f"{len({at[:10] for at in sent.values()})} day(s)"
+    return f"{len(got)} send(s)"
+
+
 def _cmd_reconcile(args, store: SqliteWatermarkStore) -> int:
     """Re-check recent PSWS and wsprdaemon sends; exit 0 all arrived (or
     unknown), 1 any missing, short or corrupt, 2 unreadable manifest or
@@ -709,9 +730,11 @@ def _cmd_reconcile(args, store: SqliteWatermarkStore) -> int:
             print(f"{p.name} reconcile error: {exc}")
             failed = True
             continue
+        wspr = isinstance(p.transport, (WsprdaemonTarSftp, WsprdaemonTarFtp))
         if got is None:
             diag = (p.transport.last_reconcile_error or "no diagnosis")
-            print(f"{p.name} listing failed: {diag.splitlines()[0]}")
+            what = "receipts fetch failed" if wspr else "listing failed"
+            print(f"{p.name} {what}: {diag.splitlines()[0]}")
             failed = True
             continue
         unknown = 0
@@ -727,7 +750,7 @@ def _cmd_reconcile(args, store: SqliteWatermarkStore) -> int:
             print(f"{p.name}: {unknown} unknown")
             if unknown == len(got):
                 print(f"{p.name}: gateway publishes no receipts for "
-                      f"{unknown} day(s)")
+                      f"{_unknown_span(store, p, got, args.days)}")
     return 2 if failed else (1 if bad else 0)
 
 
