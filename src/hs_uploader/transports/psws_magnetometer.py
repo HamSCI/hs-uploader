@@ -40,11 +40,21 @@ with colons kept in both timestamps — e.g.
 S000170).  Select it with ``remote_path="magData"``, ``trigger_path=""``,
 ``trigger_prefix="m"``, ``trigger_ts_colons=True``.
 
-Note on verification: this transport treats a zero sftp return code as
-success and does NOT re-``ls`` the trigger directory afterwards.  The
-PSWS server *consumes* the trigger dir on ingest, so a post-upload
-``ls -d <trigger>`` is racy and yields false "verification failed"
-negatives (the bug in the original ``SFTPUpload.verify()``).
+Note on verification: the transport runs two sftp sessions.  Session 1
+puts the data, then runs ``ls -l`` on every remote directory it sent into.
+The transport compares that listing with what it sent (see
+``psws_listing``): every file must stand at its sent size.  It records the
+result in the watermark store whatever the verdict.  Only a verdict of
+``arrived`` lets session 2 run, and session 2 does one thing: it creates
+the trigger directory.  A missing or short file returns ``retry_later``
+and no trigger exists, so PSWS never ingests a partial dataset.  sftp rc 0
+alone no longer counts as delivered.
+
+The trigger directory itself is never read back.  The PSWS server
+*consumes* the trigger dir on ingest, so an ``ls -d <trigger>`` after the
+upload is racy and yields false "verification failed" negatives (the bug
+in the original ``SFTPUpload.verify()``).  The listing covers the data
+directories only.
 """
 
 from __future__ import annotations
@@ -58,6 +68,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from ..core import BatchPolicy, Outcome, RecordBatch
+from .psws_listing import compare, parse_ls_l, remote_dirs
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +203,8 @@ class PswsMagnetometerSftp:
         self.bandwidth_limit_kbps = bandwidth_limit_kbps
         self.dry_run = dry_run
         self.name = name or f"psws-sftp:{host}:{instrument_id}"
+        # Set by ``build_entry`` to the watermark store; records each send.
+        self.delivery_log = None
 
     # ---- Transport protocol ------------------------------------------------
 
@@ -289,14 +302,22 @@ class PswsMagnetometerSftp:
                 f'-rm "{remote_zip}"',
                 f'rename "{remote_zip}.part" "{remote_zip}"',
             ]
+        # Session 1 ends with a listing of every directory we sent into.
+        # A top-level dir is "", listed with a bare ``ls -l``.
+        planned = self._planned_files(dataset_path, dataset_name)
+        dirs = remote_dirs(planned)
+        for d in dirs:
+            batch_lines.append(f'ls -l "{d}"' if d else "ls -l")
+        batch_lines.append("quit")
+        batch_input = ("\n".join(batch_lines) + "\n").encode()
+
         # ``-mkdir`` (leading dash) tells sftp's batch mode to ignore an
         # error for this line instead of aborting the whole batch, so a
         # re-upload / retry whose trigger dir already exists still
-        # succeeds (rc=0).  put/rename stay strict so real transfer
-        # failures still surface.
-        batch_lines.append(f'-mkdir "{self._trigger_remote_path(trigger)}"')
-        batch_lines.append("quit")
-        batch_input = ("\n".join(batch_lines) + "\n").encode()
+        # succeeds (rc=0).  Session 2 runs only after the listing agrees.
+        trigger_input = (
+            f'-mkdir "{self._trigger_remote_path(trigger)}"\nquit\n'
+        ).encode()
 
         if self.dry_run:
             logger.info(
@@ -306,15 +327,33 @@ class PswsMagnetometerSftp:
                 trigger,
             )
             logger.debug("[dry-run] sftp batch:\n%s", batch_input.decode())
+            logger.debug("[dry-run] trigger batch:\n%s", trigger_input.decode())
             return Outcome.acked()
 
-        rc, output = self._run_sftp(user, self._ssh_key(identity), batch_input)
+        key = self._ssh_key(identity)
+        sent_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rc, output = self._run_sftp(user, key, batch_input)
         if rc == 0:
-            logger.info(
-                "PswsDatasetSftp: uploaded %s -> %s@%s (trigger=%s)",
-                dataset_name, user, self.host, trigger,
-            )
-            return Outcome.acked()
+            result = compare(planned, parse_ls_l(output), dirs)
+            self._record_delivery(dataset_name, planned, sent_at, result)
+            if result.verdict != "arrived":
+                reason = f"psws listing: {result.reason()}"
+                logger.warning(
+                    "PswsDatasetSftp: %s for %s", reason, dataset_name,
+                )
+                return Outcome.retry_later(reason)
+            if result.extra:
+                logger.info(
+                    "PswsDatasetSftp: %d extra file(s) in %s (reported, left alone)",
+                    len(result.extra), dataset_name,
+                )
+            rc, output = self._run_sftp(user, key, trigger_input)
+            if rc == 0:
+                logger.info(
+                    "PswsDatasetSftp: uploaded %s -> %s@%s (trigger=%s)",
+                    dataset_name, user, self.host, trigger,
+                )
+                return Outcome.acked()
 
         # rc != 0 -- log + retry_later.  We don't try to distinguish
         # "host key changed" or "network blip" from "permanent
@@ -327,6 +366,61 @@ class PswsMagnetometerSftp:
         )
         return Outcome.retry_later(f"sftp rc={rc}: {detail}")
 
+    def _plan(
+        self, dataset_path: Path, dataset_name: str
+    ) -> list[tuple[Path, str, int]]:
+        """(local file, remote path, size) for every file the put lines send.
+
+        The one builder behind both the puts and the listing check, so the
+        two cannot spell a remote path differently.
+        """
+        if not dataset_path.is_dir():
+            return [(
+                dataset_path,
+                self._remote_path(dataset_path.name),
+                dataset_path.stat().st_size,
+            )]
+        base = self._remote_path(dataset_name)
+        plan: list[tuple[Path, str, int]] = []
+        for root, dirs, files in os.walk(dataset_path):
+            dirs.sort()
+            rel = os.path.relpath(root, dataset_path)
+            remote_dir = base if rel == "." else f"{base}/{rel}"
+            for f in sorted(files):
+                local_file = Path(root) / f
+                plan.append(
+                    (local_file, f"{remote_dir}/{f}", local_file.stat().st_size)
+                )
+        return plan
+
+    def _planned_files(
+        self, dataset_path: Path, dataset_name: str
+    ) -> list[tuple[str, int]]:
+        """(remote path, size) for each file this send puts on the server."""
+        return [(r, n) for _l, r, n in self._plan(dataset_path, dataset_name)]
+
+    def _record_delivery(self, dataset_name, planned, sent_at, result) -> None:
+        log = self.delivery_log
+        if log is None:
+            return
+        try:
+            log.record_delivery(
+                # The transport does not know its pipeline name; the
+                # orchestrator's dest_id is this transport's ``name``.
+                pipeline=self.name,
+                dataset=dataset_name,
+                dest_id=self.name,
+                files=planned,
+                sent_at=sent_at,
+                verdict=result.verdict,
+                detail=result.reason(),
+            )
+        except Exception:  # a log failure must not fail a send
+            logger.warning(
+                "PswsDatasetSftp: could not record delivery of %s",
+                dataset_name, exc_info=True,
+            )
+
     def _dir_put_lines(self, local_path: Path, remote_name: str) -> list[str]:
         """Recursive ``mkdir``/``put`` batch for a directory dataset.
 
@@ -338,15 +432,15 @@ class PswsMagnetometerSftp:
         # abort the batch; ``put`` stays strict so transfer errors surface.
         base = self._remote_path(remote_name)
         lines = [f'-mkdir "{base}"']
-        for root, dirs, files in os.walk(local_path):
+        puts = {r: l for l, r, _n in self._plan(local_path, remote_name)}
+        for root, dirs, _files in os.walk(local_path):
             dirs.sort()
             rel = os.path.relpath(root, local_path)
             remote_dir = base if rel == "." else f"{base}/{rel}"
             for d in sorted(dirs):
                 lines.append(f'-mkdir "{remote_dir}/{d}"')
-            for f in sorted(files):
-                local_file = os.path.join(root, f)
-                lines.append(f'put "{local_file}" "{remote_dir}/{f}"')
+            for f in sorted(_files):
+                lines.append(f'put "{puts[f"{remote_dir}/{f}"]}" "{remote_dir}/{f}"')
         return lines
 
     def _remote_path(self, leaf: str) -> str:

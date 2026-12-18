@@ -412,6 +412,8 @@ def build_entry(
                            sinks_dir=sinks_dir, marker=marker)
     _refuse_untagged_sigmondb(entry["source"], entry["transport"])
     transport = wrap_if_discard(entry, _build_transport(entry["transport"]))
+    if hasattr(transport, "delivery_log"):
+        transport.delivery_log = watermark
     identity = _identity(base_identity, entry.get("identity"))
     mrpp = entry.get("max_records_per_pump")
     pipe = Pipeline(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -133,17 +134,84 @@ def _run_fail(*args, **kwargs):
     return res
 
 
+# ---- fake sftp that answers ``ls -l`` from a remote dict --------------------
+
+
+class FakeSftp:
+    """Stands in for ``subprocess.run``.  Keeps ``remote`` (path -> size):
+    ``put`` writes it, ``-rm`` and ``rename`` change it, ``ls -l`` lists it.
+    ``drop`` names remote paths that never land; ``shrink`` maps a remote
+    path to the size that lands instead.  ``fail_call`` is a 1-based call
+    number that returns rc 2."""
+
+    def __init__(self, drop=(), shrink=None, fail_call=None):
+        self.remote = {}
+        self.drop = set(drop)
+        self.shrink = dict(shrink or {})
+        self.fail_call = fail_call
+        self.inputs = []
+        self.argvs = []
+
+    @property
+    def triggers(self):
+        return [l for body in self.inputs for l in body.splitlines()
+                if re.match(r'-mkdir "[^"]*[cm]OBS[^"]*_#', l)]
+
+    def __call__(self, argv, **kw):
+        body = kw["input"].decode()
+        self.argvs.append(argv)
+        self.inputs.append(body)
+        res = MagicMock()
+        res.stderr = b""
+        if self.fail_call == len(self.inputs):
+            res.returncode = 2
+            res.stdout = b""
+            res.stderr = b"Permission denied (publickey).\n"
+            return res
+        out = []
+        for line in body.splitlines():
+            line = line.lstrip("-")
+            m = re.match(r'put "([^"]*)" "([^"]*)"$', line)
+            if m:
+                dest = m.group(2)
+                key = dest.removesuffix(".part")
+                if key not in self.drop:
+                    size = Path(m.group(1)).stat().st_size
+                    self.remote[dest] = self.shrink.get(key, size)
+                continue
+            m = re.match(r'rm "([^"]*)"$', line)
+            if m:
+                self.remote.pop(m.group(1), None)
+                continue
+            m = re.match(r'rename "([^"]*)" "([^"]*)"$', line)
+            if m:
+                if m.group(1) in self.remote:
+                    self.remote[m.group(2)] = self.remote.pop(m.group(1))
+                continue
+            m = re.match(r'ls -l(?: "([^"]*)")?$', line)
+            if m:
+                d = m.group(1) or ""
+                for path, size in sorted(self.remote.items()):
+                    if posixpath.dirname(path) == d:
+                        out.append(f"-rw-r--r--    1 u        g        {size} "
+                                   f"Dec 18 00:00 {path}")
+        res.returncode = 0
+        res.stdout = ("\n".join(out) + "\n").encode()
+        return res
+
+
 def test_ship_invokes_sftp_with_expected_argv(tmp_path):
     z, rec = _zip_record(tmp_path)
     batch = RecordBatch(records=[rec], cursor_after=b"")
     t = PswsMagnetometerSftp(instrument_id="RM3100")
 
-    with patch("subprocess.run", side_effect=_run_ok) as run_mock:
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake) as run_mock:
         outcome = t.ship(batch, _ident())
 
     assert outcome.kind == "acked"
-    run_mock.assert_called_once()
-    args, kwargs = run_mock.call_args
+    assert run_mock.call_count == 2
+    args, kwargs = run_mock.call_args  # call 2: the trigger
     argv = args[0]
     assert argv[0] == "sftp"
     assert "BatchMode=yes" in argv
@@ -156,22 +224,17 @@ def test_ship_sftp_batch_input_has_put_rename_mkdir(tmp_path):
     batch = RecordBatch(records=[rec], cursor_after=b"")
     t = PswsMagnetometerSftp(instrument_id="RM3100")
 
-    captured = {}
-    def _capture(*args, **kwargs):
-        captured["input"] = kwargs["input"]
-        res = MagicMock(); res.returncode = 0
-        res.stdout = b""; res.stderr = b""
-        return res
-
-    with patch("subprocess.run", side_effect=_capture):
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
         t.ship(batch, _ident())
 
-    body = captured["input"].decode()
-    # Three operations: put .part, rename to final, mkdir trigger.
+    # Session 1: put .part, rename to final, list.  Session 2: the trigger.
+    body, trig = fake.inputs
     assert 'put "' in body and '.part"' in body
     assert 'rename "' in body and "OBS2026-05-12T00:00.zip" in body
-    assert 'mkdir "cOBS2026-05-12T00:00_#RM3100_#' in body
-    assert body.rstrip().endswith("quit")
+    assert "mkdir" not in body
+    assert trig.startswith('-mkdir "cOBS2026-05-12T00:00_#RM3100_#')
+    assert body.rstrip().endswith("quit") and trig.rstrip().endswith("quit")
 
 
 def test_ship_failure_returns_retry_later(tmp_path):
@@ -258,31 +321,30 @@ def test_dir_upload_batch_has_recursive_mkdir_put_then_trigger(tmp_path):
     batch = RecordBatch(records=[rec], cursor_after=b"")
     t = PswsMagnetometerSftp(instrument_id="367", table="grape.dataset")
 
-    captured = {}
-    def _capture(*args, **kwargs):
-        captured["input"] = kwargs["input"]
-        res = MagicMock(); res.returncode = 0
-        res.stdout = b""; res.stderr = b""
-        return res
-
-    with patch("subprocess.run", side_effect=_capture):
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
         outcome = t.ship(batch, _ident())
 
     assert outcome.kind == "acked"
-    body = captured["input"].decode()
+    body = fake.inputs[0]
     lines = body.splitlines()
     # Top-level dataset dir is created first, then the ch0 subdir, then puts.
     assert lines[0] == '-mkdir "OBS2026-06-28T00-00"'  # error-tolerant mkdir
     assert '-mkdir "OBS2026-06-28T00-00/ch0"' in body
     assert 'put "' in body and '/ch0/data@0.bin" "OBS2026-06-28T00-00/ch0/data@0.bin"' in body
     assert 'put "' in body and 'gap_summary.json" "OBS2026-06-28T00-00/gap_summary.json"' in body
-    # Trigger dir comes after the data, and there is NO post-upload ls/verify.
-    assert '-mkdir "cOBS2026-06-28T00-00_#367_#' in body
-    assert "ls " not in body
-    trig_idx = next(i for i, l in enumerate(lines) if l.startswith('-mkdir "cOBS'))
+    # Session 1 lists each remote dir after the puts and holds no trigger;
+    # the trigger is alone in session 2.  The trigger dir is never listed.
     put_idx = max(i for i, l in enumerate(lines) if l.startswith('put "'))
-    assert trig_idx > put_idx  # trigger created only after all data is put
+    ls_lines = [l for l in lines if l.startswith("ls -l")]
+    assert ls_lines == ['ls -l "OBS2026-06-28T00-00"',
+                        'ls -l "OBS2026-06-28T00-00/ch0"']
+    assert min(i for i, l in enumerate(lines) if l.startswith("ls -l")) > put_idx
+    assert 'cOBS' not in body
     assert lines[-1] == "quit"
+    trig_lines = fake.inputs[1].splitlines()
+    assert len(trig_lines) == 2 and trig_lines[1] == "quit"
+    assert trig_lines[0].startswith('-mkdir "cOBS2026-06-28T00-00_#367_#')
 
 
 def test_dir_upload_failure_retry_later(tmp_path):
@@ -331,28 +393,23 @@ def test_mag_zip_lands_in_magdata_and_trigger_at_top_level(tmp_path):
     batch = RecordBatch(records=[rec], cursor_after=b"")
     t = _mag_transport()
 
-    captured = {}
-    def _capture(*args, **kwargs):
-        captured["input"] = kwargs["input"]
-        res = MagicMock(); res.returncode = 0
-        res.stdout = b""; res.stderr = b""
-        return res
-
-    with patch("subprocess.run", side_effect=_capture):
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
         assert t.ship(batch, _ident("S000170")).kind == "acked"
 
-    lines = captured["input"].decode().splitlines()
+    lines = fake.inputs[0].splitlines()
     # The data subdirectory is ensured (error-tolerant) before the put.
     assert lines[0] == '-mkdir "magData"'
     assert any(l.startswith('put "') and
                l.endswith('"magData/OBS2026-08-11T00:00.zip.part"') for l in lines)
     assert 'rename "magData/OBS2026-08-11T00:00.zip.part" "magData/OBS2026-08-11T00:00.zip"' in lines
     # Trigger is NOT under magData/ — top level of the station home.
-    trig = [l for l in lines if l.startswith('-mkdir "mOBS')]
-    assert len(trig) == 1, lines
-    assert trig[0].startswith('-mkdir "mOBS2026-08-11T00:00_#372_#')
-    assert "magData/mOBS" not in captured["input"].decode()
+    assert 'ls -l "magData"' in lines
+    assert not [l for l in lines if "mOBS" in l]  # trigger waits for session 2
     assert lines[-1] == "quit"
+    trig = fake.inputs[1].splitlines()
+    assert trig[0].startswith('-mkdir "mOBS2026-08-11T00:00_#372_#')
+    assert "magData/mOBS" not in "".join(fake.inputs)
 
 
 def test_trigger_path_defaults_to_remote_path_for_grape_back_compat(tmp_path):
@@ -361,17 +418,11 @@ def test_trigger_path_defaults_to_remote_path_for_grape_back_compat(tmp_path):
     batch = RecordBatch(records=[rec], cursor_after=b"")
     t = PswsMagnetometerSftp(instrument_id="RM3100", remote_path="incoming")
 
-    captured = {}
-    def _capture(*args, **kwargs):
-        captured["input"] = kwargs["input"]
-        res = MagicMock(); res.returncode = 0
-        res.stdout = b""; res.stderr = b""
-        return res
-
-    with patch("subprocess.run", side_effect=_capture):
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
         t.ship(batch, _ident())
 
-    body = captured["input"].decode()
+    body = "".join(fake.inputs)
     assert '-mkdir "incoming/cOBS2026-05-12T00:00_#RM3100_#' in body
 
 
@@ -392,17 +443,11 @@ def test_rename_is_preceded_by_error_tolerant_rm(tmp_path):
     batch = RecordBatch(records=[rec], cursor_after=b"")
     t = _mag_transport()
 
-    captured = {}
-    def _capture(*args, **kwargs):
-        captured["input"] = kwargs["input"]
-        res = MagicMock(); res.returncode = 0
-        res.stdout = b""; res.stderr = b""
-        return res
-
-    with patch("subprocess.run", side_effect=_capture):
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
         t.ship(batch, _ident("S000170"))
 
-    lines = captured["input"].decode().splitlines()
+    lines = fake.inputs[0].splitlines()
     dest = "magData/OBS2026-08-22T00:00.zip"
     rm_idx = lines.index(f'-rm "{dest}"')
     ren_idx = lines.index(f'rename "{dest}.part" "{dest}"')
@@ -432,18 +477,12 @@ def test_replay_reships_the_dataset(tmp_path):
     z, rec = _zip_record(tmp_path, date="2026-08-22")
     t = _mag_transport()
 
-    captured = {}
-    def _capture(*args, **kwargs):
-        captured["input"] = kwargs["input"]
-        res = MagicMock(); res.returncode = 0
-        res.stdout = b""; res.stderr = b""
-        return res
-
-    with patch("subprocess.run", side_effect=_capture):
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
         outcome = t.replay(str(z).encode(), _ident("S000170"))
 
     assert outcome.kind == "acked"
-    assert 'magData/OBS2026-08-22T00:00.zip.part' in captured["input"].decode()
+    assert 'magData/OBS2026-08-22T00:00.zip.part' in fake.inputs[0]
 
 
 def test_replay_of_vanished_dataset_is_permanent(tmp_path):
@@ -457,3 +496,179 @@ def test_replay_without_a_path_is_permanent_not_an_endless_retry(tmp_path):
     t = _mag_transport()
     outcome = t.replay(b"", _ident("S000170"))
     assert outcome.kind == "permanent"
+
+
+# ---- listing check before the trigger ----------------------------------------
+
+
+def _send(t, rec, ident=None):
+    return t.ship(RecordBatch(records=[rec], cursor_after=b""), ident or _ident())
+
+
+def test_ship_lists_then_triggers_in_second_session(tmp_path):
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
+        outcome = _send(t, rec)
+    assert outcome.kind == "acked"
+    assert len(fake.inputs) == 2
+    s1, s2 = fake.inputs[0].splitlines(), fake.inputs[1].splitlines()
+    assert s1.count('ls -l "magData"') == 1
+    assert not [l for l in s1 if "mOBS" in l]
+    assert s2[0].startswith('-mkdir "mOBS2026-08-11T00:00_#372_#')
+    assert s2[1:] == ["quit"]
+
+
+def test_top_level_file_lists_with_bare_ls(tmp_path):
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = PswsMagnetometerSftp(instrument_id="372")  # no remote_path
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
+        outcome = _send(t, rec)
+    assert outcome.kind == "acked"
+    assert "ls -l" in fake.inputs[0].splitlines()
+
+
+def test_missing_file_returns_retry_later_without_trigger(tmp_path):
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    fake = FakeSftp(drop={"magData/OBS2026-08-11T00:00.zip"})
+    with patch("subprocess.run", side_effect=fake):
+        outcome = _send(t, rec)
+    assert outcome.kind == "retry_later"
+    assert outcome.reason.startswith("psws listing: missing")
+    assert len(fake.inputs) == 1
+    assert fake.triggers == []
+
+
+def test_short_file_returns_retry_later_without_trigger(tmp_path):
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    fake = FakeSftp(shrink={"magData/OBS2026-08-11T00:00.zip": 3})
+    with patch("subprocess.run", side_effect=fake):
+        outcome = _send(t, rec)
+    assert outcome.kind == "retry_later"
+    assert outcome.reason.startswith("psws listing: ")
+    assert "short 1" in outcome.reason
+    assert len(fake.inputs) == 1
+    assert fake.triggers == []
+
+
+def test_trigger_failure_retries_and_triggers_once(tmp_path):
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    fake = FakeSftp(fail_call=2)
+    with patch("subprocess.run", side_effect=fake):
+        outcome = _send(t, rec)
+    assert outcome.kind == "retry_later"
+    assert "rc=2" in outcome.reason
+    # Replay with both sessions OK: the replayed send holds one trigger.
+    fake2 = FakeSftp()
+    with patch("subprocess.run", side_effect=fake2):
+        assert t.replay(str(z).encode(), _ident()).kind == "acked"
+    assert len(fake2.triggers) == 1
+
+
+def test_extra_remote_file_does_not_block_the_trigger(tmp_path):
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    fake = FakeSftp()
+    fake.remote["magData/stray.zip"] = 9
+    with patch("subprocess.run", side_effect=fake):
+        outcome = _send(t, rec)
+    assert outcome.kind == "acked"
+    assert len(fake.triggers) == 1
+
+
+def _store(tmp_path):
+    from hs_uploader.watermark.sqlite import SqliteWatermarkStore
+    return SqliteWatermarkStore(tmp_path / "wm.db")
+
+
+def test_ship_records_delivery_with_sizes(tmp_path):
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    t.delivery_log = store = _store(tmp_path)
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
+        assert _send(t, rec).kind == "acked"
+    rows = store.deliveries(t.name, "")
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.files == [("magData/OBS2026-08-11T00:00.zip", z.stat().st_size)]
+    assert row.verdict == "arrived"
+    assert row.dataset == "OBS2026-08-11T00:00"
+    assert row.dest_id == t.name
+    assert re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", row.sent_at)
+
+
+def test_missing_file_is_recorded_as_missing(tmp_path):
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    t.delivery_log = store = _store(tmp_path)
+    fake = FakeSftp(drop={"magData/OBS2026-08-11T00:00.zip"})
+    with patch("subprocess.run", side_effect=fake):
+        _send(t, rec)
+    assert [r.verdict for r in store.deliveries(t.name, "")] == ["missing"]
+
+
+def test_ship_on_v3_store_still_acks(tmp_path):
+    from test_watermark_sqlite import _make_v3
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    t.delivery_log = store = _store(tmp_path)
+    _make_v3(store)
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
+        outcome = _send(t, rec)
+    assert outcome.kind == "acked"
+    assert store.deliveries(t.name, "") == []
+
+
+def test_build_entry_hands_the_store_to_the_transport(tmp_path):
+    from hs_uploader.pipeline_factory import build_entry
+    store = _store(tmp_path)
+    entry = {
+        "name": "mag-psws",
+        "source": {"type": "filetree", "root": str(tmp_path),
+                   "pattern": "*.zip", "table": TABLE},
+        "transport": {"type": "psws_dataset", "instrument_id": "372"},
+    }
+    pipe = build_entry(entry, base_identity={}, watermark=store)
+    assert pipe.transport.delivery_log is store
+
+
+def test_persistent_missing_dead_letters(tmp_path):
+    import time
+    from hs_uploader.core import Pipeline, RetryPolicy, Uploader
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    store = _store(tmp_path)
+    t = _mag_transport()
+    t.delivery_log = store
+
+    class OneZip:
+        def source_id(self): return "psws-test"
+        def health(self): return "ok"
+        def iter_batches(self, cursor, limit):
+            if cursor < b"1":
+                yield RecordBatch(records=(rec,), cursor_after=b"1")
+        def commit(self, token): return None
+
+    pipe = Pipeline(name="mag-psws", source=OneZip(), transport=t,
+                    watermark=store, identity=_ident(),
+                    retry=RetryPolicy(base=1.0, cap_sec=1.0, max_attempts=2))
+    fake = FakeSftp(drop={"magData/OBS2026-08-11T00:00.zip"})
+    with patch("subprocess.run", side_effect=fake):
+        Uploader([pipe]).pump()
+        clock = [time.time() + 86_400.0]
+        up = Uploader([pipe], now_fn=lambda: clock[0])
+        for _ in range(6):
+            if store.dead_letter_count():
+                break  # the source would re-offer the record after this
+            clock[0] += 3600.0
+            up.pump()
+    assert store.dead_letter_count() == 1
+    row = store._conn.execute("SELECT final_error FROM dead_letter").fetchone()
+    assert row[0].startswith("psws listing: missing")
+    assert fake.triggers == []
