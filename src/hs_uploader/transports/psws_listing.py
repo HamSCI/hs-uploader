@@ -38,10 +38,18 @@ class ListingVerdict:
         return "; ".join(parts)
 
 
+REASON_PATH_CAP = 3
+
+
 def _tally(label: str, paths: Sequence[str]) -> str:
+    """``label N (p1, p2, p3, +K more)``: at most REASON_PATH_CAP paths named."""
     if not paths:
         return f"{label} 0"
-    return f"{label} {len(paths)} ({', '.join(paths)})"
+    shown = list(paths[:REASON_PATH_CAP])
+    rest = len(paths) - len(shown)
+    if rest:
+        shown.append(f"+{rest} more")
+    return f"{label} {len(paths)} ({', '.join(shown)})"
 
 
 def parse_ls_l(output: str) -> dict[str, int]:
@@ -59,6 +67,7 @@ def parse_ls_l(output: str) -> dict[str, int]:
             size = int(fields[4])
         except ValueError:
             continue
+        # Runs of spaces in a name collapse here; PSWS names contain no spaces.
         files[" ".join(fields[8:])] = size
     return files
 

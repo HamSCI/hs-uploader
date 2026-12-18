@@ -17,6 +17,11 @@ def test_parse_reads_size_and_path_with_question_mark_linkcount():
     assert parse_ls_l(ENTRY + "\n") == {"magData/OBS2026-12-12T00:00.zip": 1117530}
 
 
+def test_parse_year_instead_of_time_form():
+    out = "-rw-r--r--    ? 1 2  42 Dec 12  2025 a/old.zip\n"
+    assert parse_ls_l(out) == {"a/old.zip": 42}
+
+
 def test_parse_skips_directories():
     out = (
         "drwxr-xr-x    ? 9032     1020      4096 Dec 12 21:02 magData\n"
@@ -97,6 +102,63 @@ def test_reason_is_one_line_summary():
         extra=(),
     )
     assert v.reason() == "missing 1 (a/b); short 0; extra 0"
+
+
+def test_missing_and_short_follow_sent_order():
+    v = compare(
+        sent=[("a/z", 10), ("a/b", 10), ("a/y", 4), ("a/c", 4)],
+        seen={"a/y": 9, "a/c": 8},
+        dirs=["a"],
+    )
+    assert v.missing == ("a/z", "a/b")
+    assert v.short == (("a/y", 4, 9), ("a/c", 4, 8))
+
+
+def test_extra_comes_back_sorted():
+    v = compare(
+        sent=[("a/b", 1)],
+        seen={"a/b": 1, "a/zz": 1, "a/aa": 1, "a/mm": 1},
+        dirs=["a"],
+    )
+    assert v.extra == ("a/aa", "a/mm", "a/zz")
+
+
+def test_reason_short_and_extra_both_populated():
+    v = ListingVerdict(
+        verdict="short",
+        missing=(),
+        short=(("a/b", 10, 7),),
+        extra=("a/old",),
+    )
+    assert v.reason() == "missing 0; short 1 (a/b); extra 1 (a/old)"
+
+
+def test_reason_several_paths():
+    v = ListingVerdict(
+        verdict="missing",
+        missing=("a/x", "a/y"),
+        short=(("a/s", 2, 1), ("a/t", 2, 1)),
+        extra=("a/o1", "a/o2"),
+    )
+    assert v.reason() == (
+        "missing 2 (a/x, a/y); short 2 (a/s, a/t); extra 2 (a/o1, a/o2)"
+    )
+
+
+def test_reason_caps_each_list_at_three_then_counts_rest():
+    missing = tuple(f"d/f{i:02d}" for i in range(7))
+    v = ListingVerdict(verdict="missing", missing=missing, short=(), extra=())
+    assert v.reason() == "missing 7 (d/f00, d/f01, d/f02, +4 more); short 0; extra 0"
+
+
+def test_reason_cap_is_one_line_for_a_whole_day_missing():
+    missing = tuple(f"OBS2026-12-12T00-00/ch{i:03d}.h5" for i in range(400))
+    v = ListingVerdict(verdict="missing", missing=missing, short=(), extra=())
+    line = v.reason()
+    assert "\n" not in line
+    assert len(line) < 200
+    assert line.startswith("missing 400 (")
+    assert line.endswith("+397 more); short 0; extra 0")
 
 
 def test_remote_dirs_distinct_sorted():
