@@ -164,3 +164,42 @@ def test_reason_cap_is_one_line_for_a_whole_day_missing():
 def test_remote_dirs_distinct_sorted():
     files = [("b/x", 1), ("a/y", 2), ("b/z", 3), ("top.zip", 4)]
     assert remote_dirs(files) == ["", "a", "b"]
+
+
+# Verbatim from SIGMA (OpenSSH_10.0p2, PSWS account S000418), 2026-12-18:
+# the batch echo, the "." and ".." entries, a tolerant ``-ls`` of a missing
+# directory, and the path prefix ``-n`` puts on every entry.
+SIGMA_LNA = """\
+sftp> ls -lna OBS2026-12-16T00-00
+drwxr-xr-x    ? 9032     1020           53 Dec 16 20:16 OBS2026-12-16T00-00/.
+drwxr-xr-x    ? 9032     1020         4096 Dec 17 21:13 OBS2026-12-16T00-00/..
+drwxr-xr-x    ? 9032     1020           90 Dec 16 20:16 OBS2026-12-16T00-00/ch0
+-rwxr-xr-x    ? 9032     1020         3974 Dec 16 20:16 OBS2026-12-16T00-00/gap_summary.json
+sftp> -ls -lna NOPE-DIR
+Can't ls: "/S000418/NOPE-DIR" not found
+sftp> ls -lna OBS2026-12-16T00-00/ch0
+drwxr-xr-x    ? 9032     1020           90 Dec 16 20:16 OBS2026-12-16T00-00/ch0/.
+drwxr-xr-x    ? 9032     1020           53 Dec 16 20:16 OBS2026-12-16T00-00/ch0/..
+drwxr-xr-x    ? 9032     1020         4096 Dec 16 20:17 OBS2026-12-16T00-00/ch0/2026-12-16T00-00-00
+-rwxr-xr-x    ? 9032     1020         2232 Dec 16 20:16 OBS2026-12-16T00-00/ch0/drf_properties.h5
+drwxr-xr-x    ? 9032     1020           70 Dec 16 20:17 OBS2026-12-16T00-00/ch0/metadata
+-rwxr-xr-x    ? 9032     1020      1117530 Dec 12 21:02 magData/OBS2026-12-12T00:00.zip
+"""
+
+
+def test_parse_sigma_ls_lna_session_verbatim():
+    assert parse_ls_l(SIGMA_LNA) == {
+        "OBS2026-12-16T00-00/gap_summary.json": 3974,
+        "OBS2026-12-16T00-00/ch0/drf_properties.h5": 2232,
+        "magData/OBS2026-12-12T00:00.zip": 1117530,
+    }
+
+
+def test_compare_against_sigma_listing():
+    sent = [("OBS2026-12-16T00-00/gap_summary.json", 3974),
+            ("OBS2026-12-16T00-00/ch0/drf_properties.h5", 2232),
+            ("NOPE-DIR/x.bin", 1)]
+    got = compare(sent, parse_ls_l(SIGMA_LNA), remote_dirs(sent))
+    assert got.verdict == "missing"
+    assert got.missing == ("NOPE-DIR/x.bin",)
+    assert got.extra == ()

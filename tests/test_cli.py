@@ -416,6 +416,7 @@ def _reconcile_run(tmp_path, listed: bool, fail=False):
     fake = FakeSftp(fail_call=1 if fail else None)
     if listed:
         fake.remote["magData/OBS2026-08-11T00:00.zip"] = 4
+        fake.dirs.add("magData")
     man = _psws_manifest(tmp_path)
     with patch("subprocess.run", side_effect=fake):
         rc = main(["--state", str(db), "reconcile", "--manifest", str(man)])

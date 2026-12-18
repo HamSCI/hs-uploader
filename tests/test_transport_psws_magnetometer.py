@@ -134,18 +134,25 @@ def _run_fail(*args, **kwargs):
     return res
 
 
-# ---- fake sftp that answers ``ls -l`` from a remote dict --------------------
+# ---- fake sftp that answers ``ls -lna`` from a remote dict --------------------
 
 
 class FakeSftp:
-    """Stands in for ``subprocess.run``.  Keeps ``remote`` (path -> size):
-    ``put`` writes it, ``-rm`` and ``rename`` change it, ``ls -l`` lists it.
+    """Stands in for ``subprocess.run``.  Keeps ``remote`` (path -> size)
+    and ``dirs`` (directories that exist): ``put`` writes a file and its
+    parent dirs, ``mkdir`` makes a dir, ``-rm`` and ``rename`` change files,
+    ``ls -lna`` lists them as OpenSSH 10 does (``sftp>`` echo, a path prefix
+    on every entry).  A plain ``ls`` without ``-lna`` raises: the transport
+    must always ask for client-side formatting.  A strict ``ls`` of a missing
+    directory prints sftp's "Can't ls" line and ABORTS the batch (rc 1, later
+    lines not run); ``-ls`` prints the same line and goes on.
     ``drop`` names remote paths that never land; ``shrink`` maps a remote
     path to the size that lands instead.  ``fail_call`` is a 1-based call
     number that returns rc 2."""
 
     def __init__(self, drop=(), shrink=None, fail_call=None):
         self.remote = {}
+        self.dirs = {""}
         self.drop = set(drop)
         self.shrink = dict(shrink or {})
         self.fail_call = fail_call
@@ -156,6 +163,18 @@ class FakeSftp:
     def triggers(self):
         return [l for body in self.inputs for l in body.splitlines()
                 if re.match(r'-mkdir "[^"]*[cm]OBS[^"]*_#', l)]
+
+    def remove_tree(self, d):
+        """Delete directory ``d`` and everything under it, as PSWS might."""
+        self.dirs = {x for x in self.dirs if x != d and not x.startswith(d + "/")}
+        self.remote = {p: s for p, s in self.remote.items()
+                       if not p.startswith(d + "/")}
+
+    def _add_parents(self, path):
+        d = posixpath.dirname(path)
+        while d:
+            self.dirs.add(d)
+            d = posixpath.dirname(d)
 
     def __call__(self, argv, **kw):
         body = kw["input"].decode()
@@ -169,8 +188,16 @@ class FakeSftp:
             res.stderr = b"Permission denied (publickey).\n"
             return res
         out = []
-        for line in body.splitlines():
-            line = line.lstrip("-")
+        rc = 0
+        for raw in body.splitlines():
+            out.append(f"sftp> {raw}")
+            tolerant = raw.startswith("-")
+            line = raw.lstrip("-")
+            m = re.match(r'mkdir "([^"]*)"$', line)
+            if m:
+                self.dirs.add(m.group(1))
+                self._add_parents(m.group(1))
+                continue
             m = re.match(r'put "([^"]*)" "([^"]*)"$', line)
             if m:
                 dest = m.group(2)
@@ -178,6 +205,7 @@ class FakeSftp:
                 if key not in self.drop:
                     size = Path(m.group(1)).stat().st_size
                     self.remote[dest] = self.shrink.get(key, size)
+                    self._add_parents(dest)
                 continue
             m = re.match(r'rm "([^"]*)"$', line)
             if m:
@@ -188,14 +216,29 @@ class FakeSftp:
                 if m.group(1) in self.remote:
                     self.remote[m.group(2)] = self.remote.pop(m.group(1))
                 continue
-            m = re.match(r'ls -l(?: "([^"]*)")?$', line)
-            if m:
+            if line.startswith("ls"):
+                m = re.match(r'ls -lna(?: "([^"]*)")?$', line)
+                if not m:
+                    raise AssertionError(f"listing without -lna: {raw!r}")
                 d = m.group(1) or ""
+                if d not in self.dirs:
+                    out.append(f'Can\'t ls: "/S000418/{d}" not found')
+                    if tolerant:
+                        continue
+                    rc = 1
+                    break
+                prefix = f"{d}/" if d else ""
+                out.append(f"drwxr-xr-x    ? 9032     1020           53 "
+                           f"Dec 16 20:16 {prefix}.")
+                for sub in sorted(self.dirs):
+                    if sub and posixpath.dirname(sub) == d:
+                        out.append(f"drwxr-xr-x    ? 9032     1020           90 "
+                                   f"Dec 16 20:16 {sub}")
                 for path, size in sorted(self.remote.items()):
                     if posixpath.dirname(path) == d:
-                        out.append(f"-rw-r--r--    1 u        g        {size} "
-                                   f"Dec 18 00:00 {path}")
-        res.returncode = 0
+                        out.append(f"-rwxr-xr-x    ? 9032     1020 {size:>12} "
+                                   f"Dec 16 20:16 {path}")
+        res.returncode = rc
         res.stdout = ("\n".join(out) + "\n").encode()
         return res
 
@@ -337,8 +380,8 @@ def test_dir_upload_batch_has_recursive_mkdir_put_then_trigger(tmp_path):
     # the trigger is alone in session 2.  The trigger dir is never listed.
     put_idx = max(i for i, l in enumerate(lines) if l.startswith('put "'))
     ls_lines = [l for l in lines if l.startswith("ls -l")]
-    assert ls_lines == ['ls -l "OBS2026-06-28T00-00"',
-                        'ls -l "OBS2026-06-28T00-00/ch0"']
+    assert ls_lines == ['ls -lna "OBS2026-06-28T00-00"',
+                        'ls -lna "OBS2026-06-28T00-00/ch0"']
     assert min(i for i, l in enumerate(lines) if l.startswith("ls -l")) > put_idx
     assert 'cOBS' not in body
     assert lines[-1] == "quit"
@@ -404,7 +447,7 @@ def test_mag_zip_lands_in_magdata_and_trigger_at_top_level(tmp_path):
                l.endswith('"magData/OBS2026-08-11T00:00.zip.part"') for l in lines)
     assert 'rename "magData/OBS2026-08-11T00:00.zip.part" "magData/OBS2026-08-11T00:00.zip"' in lines
     # Trigger is NOT under magData/ — top level of the station home.
-    assert 'ls -l "magData"' in lines
+    assert 'ls -lna "magData"' in lines
     assert not [l for l in lines if "mOBS" in l]  # trigger waits for session 2
     assert lines[-1] == "quit"
     trig = fake.inputs[1].splitlines()
@@ -514,20 +557,20 @@ def test_ship_lists_then_triggers_in_second_session(tmp_path):
     assert outcome.kind == "acked"
     assert len(fake.inputs) == 2
     s1, s2 = fake.inputs[0].splitlines(), fake.inputs[1].splitlines()
-    assert s1.count('ls -l "magData"') == 1
+    assert s1.count('ls -lna "magData"') == 1
     assert not [l for l in s1 if "mOBS" in l]
     assert s2[0].startswith('-mkdir "mOBS2026-08-11T00:00_#372_#')
     assert s2[1:] == ["quit"]
 
 
-def test_top_level_file_lists_with_bare_ls(tmp_path):
+def test_top_level_file_lists_with_bare_ls_lna(tmp_path):
     z, rec = _zip_record(tmp_path, date="2026-08-11")
     t = PswsMagnetometerSftp(instrument_id="372")  # no remote_path
     fake = FakeSftp()
     with patch("subprocess.run", side_effect=fake):
         outcome = _send(t, rec)
     assert outcome.kind == "acked"
-    assert "ls -l" in fake.inputs[0].splitlines()
+    assert "ls -lna" in fake.inputs[0].splitlines()
 
 
 def test_missing_file_returns_retry_later_without_trigger(tmp_path):
@@ -658,18 +701,23 @@ def test_built_pipeline_records_delivery_under_manifest_name(tmp_path):
     assert len(rows) == 1 and rows[0].dest_id == pipe.transport.name
 
 
-def test_empty_dataset_is_permanent_failure_before_any_sftp(tmp_path):
+def test_empty_dataset_acks_without_sftp_trigger_or_delivery(tmp_path, caplog):
+    # Ruling R12: nothing to send is not a failure; warn and move on.
     ds = tmp_path / "OBS2026-06-28T00-00"
     ds.mkdir()
     rec = Record(table="grape.dataset", time=datetime.now(tz=timezone.utc),
                  columns={}, payload_path=ds)
     t = PswsMagnetometerSftp(instrument_id="367", table="grape.dataset")
+    t.delivery_log = store = _store(tmp_path)
     fake = FakeSftp()
-    with patch("subprocess.run", side_effect=fake):
+    with caplog.at_level("WARNING"), patch("subprocess.run", side_effect=fake):
         outcome = _send(t, rec)
-    assert outcome.kind == "permanent"
-    assert outcome.reason.startswith("empty dataset: OBS2026-06-28T00-00")
+    assert outcome.kind == "acked"
     assert fake.inputs == []
+    assert store.deliveries(t.name, "") == []
+    assert ("empty dataset OBS2026-06-28T00-00: nothing to send, "
+            "not triggering") in caplog.text
+    assert any(r.levelname == "WARNING" for r in caplog.records)
 
 
 def test_arrived_then_failed_trigger_keeps_the_delivery_row(tmp_path):
@@ -767,7 +815,7 @@ def test_reconcile_reports_later_loss_without_resend(tmp_path):
     assert len(fake.inputs) == before + 1
     body = fake.inputs[-1]
     assert "put " not in body and "mkdir" not in body and "rename" not in body
-    assert 'ls -l "magData"' in body
+    assert '-ls -lna "magData"' in body
 
 
 def test_reconcile_skips_older_than_days(tmp_path):
@@ -795,6 +843,8 @@ def test_reconcile_without_store_or_on_v3_does_nothing(tmp_path):
 
 def test_reconcile_session_failure_records_nothing(tmp_path):
     t, store, fake, z = _sent(tmp_path)
+    with patch("subprocess.run", side_effect=fake):
+        t.reconcile(_ident())  # a first check records arrived
     fake.fail_call = len(fake.inputs) + 1
     fake.remote.clear()  # a recorded check would now read missing
     with patch("subprocess.run", side_effect=fake):
@@ -825,37 +875,104 @@ def test_reconcile_lists_each_dir_once_in_one_session(tmp_path):
     with patch("subprocess.run", side_effect=fake):
         got = t.reconcile(_ident())
     assert len(fake.inputs) == 1
-    assert fake.inputs[0].splitlines().count('ls -l "magData"') == 1
+    assert fake.inputs[0].splitlines().count('-ls -lna "magData"') == 1
     assert [v.verdict for _d, v in got] == ["missing", "missing"]
 
 
-def test_ship_runs_reconcile_after_ack(tmp_path):
+def test_ship_runs_two_sessions_and_no_reconcile(tmp_path):
+    # Ruling R13: the daily reconcile is the daemon's tick, not ship()'s.
     t, store, fake, z = _sent(tmp_path)
-    assert len(fake.inputs) == 3
-    assert fake.inputs[2].splitlines() == ['ls -l "magData"', "quit"]
-    assert store.deliveries(t.name, "")[0].check_verdict == "arrived"
-
-
-def test_ship_runs_reconcile_after_ack_and_ignores_its_failure(tmp_path):
-    z, rec = _zip_record(tmp_path, date="2026-08-11")
-    t = _mag_transport()
-    t.delivery_log = store = _store(tmp_path)
-    fake = FakeSftp(fail_call=3)
-    with patch("subprocess.run", side_effect=fake):
-        outcome = _send(t, rec)
-    assert outcome.kind == "acked"
-    assert len(fake.inputs) == 3
-    assert len(fake.triggers) == 1
+    assert len(fake.inputs) == 2
     assert store.deliveries(t.name, "")[0].check_verdict == ""
 
 
-def test_ship_ignores_a_reconcile_that_raises(tmp_path):
+def test_ship_never_calls_reconcile(tmp_path):
     z, rec = _zip_record(tmp_path, date="2026-08-11")
     t = _mag_transport()
     t.delivery_log = _store(tmp_path)
     t.reconcile = MagicMock(side_effect=RuntimeError("boom"))
     with patch("subprocess.run", side_effect=FakeSftp()):
         assert _send(t, rec).kind == "acked"
+    t.reconcile.assert_not_called()
+
+
+def _grape_sent(tmp_path, dates=("2026-06-27", "2026-06-28")):
+    """Send GRAPE directory datasets with a store; return (t, store, fake)."""
+    t = PswsMagnetometerSftp(instrument_id="367", table="grape.dataset")
+    t.delivery_log = store = _store(tmp_path)
+    fake = FakeSftp()
+    for d in dates:
+        sub = tmp_path / d
+        sub.mkdir()
+        _ds, rec = _grape_dataset(sub, date=d)
+        with patch("subprocess.run", side_effect=fake):
+            assert _send(t, rec).kind == "acked"
+    return t, store, fake
+
+
+def test_reconcile_with_one_dataset_dir_gone_reads_it_missing(tmp_path):
+    t, store, fake = _grape_sent(tmp_path)
+    fake.remove_tree("OBS2026-06-27T00-00")
+    with patch("subprocess.run", side_effect=fake):
+        got = t.reconcile(_ident())
+    assert got is not None
+    assert dict((d, v.verdict) for d, v in got) == {
+        "OBS2026-06-27T00-00": "missing",
+        "OBS2026-06-28T00-00": "arrived",
+    }
+    checks = {r.dataset: r.check_verdict for r in store.deliveries(t.name, "")}
+    assert checks == {"OBS2026-06-27T00-00": "missing",
+                      "OBS2026-06-28T00-00": "arrived"}
+    # every reconcile listing is error-tolerant
+    body = fake.inputs[-1].splitlines()
+    assert all(l.startswith('-ls -lna "') for l in body[:-1])
+    assert body[-1] == "quit"
+
+
+def test_fake_strict_ls_of_a_missing_dir_aborts_the_batch(tmp_path):
+    fake = FakeSftp()
+    res = fake(["sftp"], input=b'ls -lna "gone"\nmkdir "after"\nquit\n')
+    assert res.returncode == 1
+    assert "Can't ls" in res.stdout.decode()
+    assert "after" not in fake.dirs
+    res = fake(["sftp"], input=b'-ls -lna "gone"\nmkdir "after"\nquit\n')
+    assert res.returncode == 0
+    assert "after" in fake.dirs
+
+
+def test_session_one_lists_strictly(tmp_path):
+    ds, rec = _grape_dataset(tmp_path)
+    t = PswsMagnetometerSftp(instrument_id="367", table="grape.dataset")
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
+        assert _send(t, rec).kind == "acked"
+    ls = [l for l in fake.inputs[0].splitlines() if "ls " in l]
+    assert ls and all(l.startswith('ls -lna "') for l in ls)
+
+
+def test_single_file_dataset_reports_no_extras(tmp_path):
+    # A zip in a shared dir (magData/) shares it with every other day's zip;
+    # none of them is "extra" to this dataset.
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    t.delivery_log = store = _store(tmp_path)
+    fake = FakeSftp()
+    fake.remote["magData/OBS2026-08-10T00:00.zip"] = 9
+    fake.dirs.add("magData")
+    with patch("subprocess.run", side_effect=fake):
+        assert _send(t, rec).kind == "acked"
+        got = t.reconcile(_ident())
+    assert store.deliveries(t.name, "")[0].detail.endswith("extra 0")
+    assert got[0][1].extra == ()
+
+
+def test_directory_dataset_reports_extras_inside_its_tree(tmp_path):
+    t, store, fake = _grape_sent(tmp_path, dates=("2026-06-28",))
+    fake.remote["OBS2026-06-28T00-00/ch0/stray.bin"] = 5
+    fake.remote["other.bin"] = 5  # outside the dataset's tree: not counted
+    with patch("subprocess.run", side_effect=fake):
+        got = t.reconcile(_ident())
+    assert got[0][1].extra == ("OBS2026-06-28T00-00/ch0/stray.bin",)
 
 
 def test_mkdirs_derive_from_the_plan_not_a_second_walk(tmp_path):

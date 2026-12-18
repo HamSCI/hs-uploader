@@ -202,3 +202,78 @@ def test_pipeline_state_reflects_current_manifest_only(tmp_path, monkeypatch):
     assert daemon.run("ignored.toml", once=True) == 0
     store = SqliteWatermarkStore(tmp_path / "watermarks.db")
     assert [r["name"] for r in store.pipeline_states()] == ["grape-generic"]
+
+
+# ---- the daily reconcile tick (ruling R13) ----------------------------------
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from unittest.mock import MagicMock  # noqa: E402
+
+from hs_uploader.config import StationIdentity  # noqa: E402
+
+
+def _psws_pipe(tmp_path, wm, name="grape-psws"):
+    src = FileTreeSource(
+        root=str(tmp_path),
+        specs=[FileSpec(pattern="OBS*", parser=None, table="grape.dataset")],
+        retention=FileTreeSource.KEEP, match_dirs=True,
+    )
+    t = PswsDatasetSftp(instrument_id="367", table="grape.dataset")
+    t.reconcile = MagicMock(return_value=[])
+    return Pipeline(name=name, source=src, transport=t, watermark=wm,
+                    identity=StationIdentity(call="AC0G", grid="EM38ww",
+                                             station_id="S000418"))
+
+
+T0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+
+
+def test_reconcile_tick_runs_once_per_day_per_pipeline(tmp_path):
+    wm = SqliteWatermarkStore(":memory:")
+    a, b = _psws_pipe(tmp_path, wm, "a"), _psws_pipe(tmp_path, wm, "b")
+    last: dict = {}
+    assert daemon.reconcile_tick([a, b], last, now=T0) == ["a", "b"]
+    assert a.transport.reconcile.call_count == 1
+    assert daemon.reconcile_tick([a, b], last,
+                                 now=T0 + timedelta(hours=23)) == []
+    assert a.transport.reconcile.call_count == 1
+    assert daemon.reconcile_tick([a, b], last,
+                                 now=T0 + timedelta(hours=24)) == ["a", "b"]
+    assert a.transport.reconcile.call_count == 2
+    a.transport.reconcile.assert_called_with(a.identity)
+
+
+def test_reconcile_tick_waits_while_deliverables_are_queued(tmp_path):
+    wm = SqliteWatermarkStore(":memory:")
+    p = _psws_pipe(tmp_path, wm)
+    wm.enqueue_deliverable(pipeline=p.name, payload_blob=b"/x",
+                           enqueued_at="2026-12-18T11:00:00Z",
+                           next_attempt_at="2026-12-18T13:00:00Z")
+    last: dict = {}
+    assert daemon.reconcile_tick([p], last, now=T0) == []
+    p.transport.reconcile.assert_not_called()
+    assert last == {}  # it runs as soon as the queue drains
+
+
+def test_reconcile_tick_ignores_other_transports(tmp_path):
+    wm = SqliteWatermarkStore(":memory:")
+    p = _psws_pipe(tmp_path, wm)
+    other = Pipeline(name="other", source=p.source, transport=MagicMock(),
+                     watermark=wm, identity=p.identity)
+    assert daemon.reconcile_tick([other], {}, now=T0) == []
+    other.transport.reconcile.assert_not_called()
+
+
+def test_reconcile_tick_logs_failures_and_never_raises(tmp_path, caplog):
+    wm = SqliteWatermarkStore(":memory:")
+    boom, dark = _psws_pipe(tmp_path, wm, "boom"), _psws_pipe(tmp_path, wm, "dark")
+    boom.transport.reconcile.side_effect = RuntimeError("boom")
+    dark.transport.reconcile.return_value = None  # the listing failed
+    dark.transport.last_reconcile_error = "Permission denied (publickey)."
+    last: dict = {}
+    with caplog.at_level("WARNING"):
+        assert daemon.reconcile_tick([boom, dark], last, now=T0) == ["boom", "dark"]
+    assert "boom" in caplog.text and "publickey" in caplog.text
+    # a failure still counts as the day's run: no retry storm
+    assert daemon.reconcile_tick([boom, dark], last,
+                                 now=T0 + timedelta(hours=1)) == []

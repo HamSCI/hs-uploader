@@ -41,7 +41,10 @@ S000170).  Select it with ``remote_path="magData"``, ``trigger_path=""``,
 ``trigger_prefix="m"``, ``trigger_ts_colons=True``.
 
 Note on verification: the transport runs two sftp sessions.  Session 1
-puts the data, then runs ``ls -l`` on every remote directory it sent into.
+puts the data, then runs ``ls -lna`` on every remote directory it sent into.
+``-n`` makes sftp format the listing itself, so every entry carries its
+path prefix on every OpenSSH version; ``-a`` shows the dotfiles the plan
+may hold.
 The transport compares that listing with what it sent (see
 ``psws_listing``): every file must stand at its sent size.  It records the
 result in the watermark store whatever the verdict.  Only a verdict of
@@ -50,10 +53,14 @@ the trigger directory.  A missing or short file returns ``retry_later``
 and no trigger exists, so PSWS never ingests a partial dataset.  sftp rc 0
 alone no longer counts as delivered.
 
-After a successful trigger, ``reconcile`` runs a third, listing-only session
-over the last seven days of recorded sends and stores a check verdict per
-dataset.  It reports only: it never re-sends and never re-triggers.
-``hs-uploader reconcile`` runs the same check on demand.
+``reconcile`` runs a listing-only session over the last seven days of
+recorded sends and stores a check verdict per dataset.  It reports only: it
+never re-sends and never re-triggers.  ``ship()`` never calls it.  The daemon
+runs it as a tick, at most once a day per PSWS pipeline, when that pipeline
+holds no queued deliverable (``daemon.reconcile_tick``);
+``hs-uploader reconcile`` runs the same check on demand.  Its listings use
+``-ls`` (error-tolerant), so one vanished directory does not abort the
+session; that dataset's files then read missing.
 
 The trigger directory itself is never read back.  The PSWS server
 *consumes* the trigger dir on ingest, so an ``ls -d <trigger>`` after the
@@ -74,7 +81,8 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from ..core import BatchPolicy, Outcome, RecordBatch
-from .psws_listing import ListingVerdict, compare, parse_ls_l, remote_dirs
+from .psws_listing import (ListingVerdict, compare, parse_ls_l, remote_dirs,
+                           tree_dirs)
 
 logger = logging.getLogger(__name__)
 
@@ -302,7 +310,13 @@ class PswsMagnetometerSftp:
         # One walk: the puts and the listing check share this snapshot.
         planned = self._planned_files(dataset_path, dataset_name)
         if not planned:
-            return Outcome.permanent_failure(f"empty dataset: {dataset_name}")
+            # Ruling R12: nothing to send is not a failure.  No sftp, no
+            # trigger, no delivery row.
+            logger.warning(
+                "empty dataset %s: nothing to send, not triggering",
+                dataset_name,
+            )
+            return Outcome.acked()
         batch_lines = [f'-mkdir "{self.remote_path}"'] if self.remote_path else []
         if is_dir:
             batch_lines += self._dir_put_lines(dataset_path, dataset_name, planned)
@@ -317,8 +331,9 @@ class PswsMagnetometerSftp:
                 f'-rm "{remote_zip}"',
                 f'rename "{remote_zip}.part" "{remote_zip}"',
             ]
-        # Session 1 ends with a listing of every directory we sent into.
-        # A top-level dir is "", listed with a bare ``ls -l``.
+        # Session 1 ends with a strict listing of every directory we sent
+        # into (it just made them; a failure there should fail the session).
+        # A top-level dir is "", listed with a bare ``ls -lna``.
         dirs = remote_dirs(planned)
         batch_lines += self._ls_lines(dirs)
         batch_lines.append("quit")
@@ -347,7 +362,8 @@ class PswsMagnetometerSftp:
         sent_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         rc, output = self._run_sftp(user, key, batch_input)
         if rc == 0:
-            result = compare(planned, parse_ls_l(output), dirs)
+            result = compare(planned, parse_ls_l(output),
+                             tree_dirs(dataset_name, dirs))
             self._record_delivery(dataset_name, planned, sent_at, result)
             if result.verdict != "arrived":
                 reason = f"psws listing: {result.reason()}"
@@ -366,15 +382,6 @@ class PswsMagnetometerSftp:
                     "PswsDatasetSftp: uploaded %s -> %s@%s (trigger=%s)",
                     dataset_name, user, self.host, trigger,
                 )
-                # Report-only re-check of recent sends.  Nothing it does
-                # reaches the outcome: the data is acked and triggered.
-                try:
-                    self.reconcile(identity)
-                except Exception:
-                    logger.warning(
-                        "PswsDatasetSftp: reconcile after %s failed",
-                        dataset_name, exc_info=True,
-                    )
                 return Outcome.acked()
 
         # rc != 0 -- log + retry_later.  We don't try to distinguish
@@ -389,9 +396,15 @@ class PswsMagnetometerSftp:
         return Outcome.retry_later(f"sftp rc={rc}: {detail}")
 
     @staticmethod
-    def _ls_lines(dirs: Sequence[str]) -> list[str]:
-        """``ls -l`` batch lines; the top-level dir ``""`` takes a bare ``ls -l``."""
-        return [f'ls -l "{d}"' if d else "ls -l" for d in dirs]
+    def _ls_lines(dirs: Sequence[str], *, tolerant: bool = False) -> list[str]:
+        """``ls -lna`` batch lines; the top-level dir ``""`` takes a bare
+        ``ls -lna``.  ``-n`` forces client-side formatting, which puts the
+        path prefix on every entry on every OpenSSH version; ``-a`` lists
+        the dotfiles ``_planned_files`` may plan.  ``tolerant`` prefixes each
+        line with ``-``: a missing directory then prints "Can't ls" and the
+        batch goes on, where a strict ``ls`` aborts it with rc 1."""
+        dash = "-" if tolerant else ""
+        return [f'{dash}ls -lna "{d}"' if d else f"{dash}ls -lna" for d in dirs]
 
     def reconcile(
         self, identity, *, days: int = 7, now: Optional[datetime] = None
@@ -406,6 +419,12 @@ class PswsMagnetometerSftp:
         no send in the window).  Returns None when the listing session
         failed; nothing is recorded then and ``last_reconcile_error`` holds
         the diagnosis.
+
+        Days sent before the handoff checks shipped have no ``deliveries``
+        rows, so it does not check them.  Run from the CLI, it belongs to the
+        service user (hsupload), not root: root's ssh config may lack a
+        station's ProxyCommand, and a root run can leave root-owned WAL
+        files beside the store.
         """
         self.last_reconcile_error = ""
         log = self.delivery_log
@@ -421,8 +440,10 @@ class PswsMagnetometerSftp:
         if not rows:
             return []
         dirs = sorted({d for row in rows for d in remote_dirs(row.files)})
+        # Error-tolerant: a directory PSWS removed must not abort the
+        # session; its datasets' files then read missing.
         batch_input = (
-            "\n".join(self._ls_lines(dirs) + ["quit"]) + "\n"
+            "\n".join(self._ls_lines(dirs, tolerant=True) + ["quit"]) + "\n"
         ).encode()
         user = self._sftp_user(identity)
         rc, output = self._run_sftp(user, self._ssh_key(identity), batch_input)
@@ -437,7 +458,8 @@ class PswsMagnetometerSftp:
         checked_at = now.astimezone(timezone.utc).strftime(fmt)
         results: list[tuple[str, ListingVerdict]] = []
         for row in rows:
-            result = compare(row.files, seen, remote_dirs(row.files))
+            result = compare(row.files, seen,
+                             tree_dirs(row.dataset, remote_dirs(row.files)))
             log.record_check(
                 pipeline=pipeline, dataset=row.dataset, checked_at=checked_at,
                 check_verdict=result.verdict, detail=result.reason(),

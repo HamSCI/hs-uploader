@@ -1,6 +1,6 @@
 """PSWS listing parser and comparer.
 
-Pure functions, no I/O.  The sftp transport runs ``ls -l`` on each
+Pure functions, no I/O.  The sftp transport runs ``ls -lna`` on each
 remote directory it sent into, feeds the output to ``parse_ls_l``, and
 asks ``compare`` whether what it sent is what the server now holds.
 
@@ -12,6 +12,9 @@ Verdicts, most severe first:
 
 An extra file (one the server holds in a sent directory that this run
 did not send) never changes the verdict.  It is reported, nothing more.
+Only a directory dataset counts extras, inside its own tree
+(``tree_dirs``): a single-file dataset, such as a zip in the shared
+``magData/``, shares its directory with every other day's file.
 """
 
 from __future__ import annotations
@@ -121,3 +124,14 @@ def remote_dirs(files: Sequence[tuple[str, int]]) -> list[str]:
     A top-level file contributes ``""``, the remote working directory.
     """
     return sorted({posixpath.dirname(path) for path, _size in files})
+
+
+def tree_dirs(dataset: str, dirs: Sequence[str]) -> list[str]:
+    """The directories of ``dirs`` inside the dataset's own tree.
+
+    A directory dataset sends into ``<remote>/<dataset>`` and below, so each
+    of its directories names the dataset as one path component.  A
+    single-file dataset (``magData/OBS<date>.zip``) has no tree of its own:
+    the result is empty, and ``compare`` then reports no extras.
+    """
+    return [d for d in dirs if dataset in d.split("/")]

@@ -38,7 +38,7 @@ import socket
 import threading
 import tomllib
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
@@ -893,6 +893,60 @@ def _needs_wake(pipes: list[Pipeline]) -> bool:
     return any(isinstance(p.source, sink_types) for p in pipes)
 
 
+RECONCILE_EVERY = timedelta(hours=24)
+
+
+def reconcile_tick(pipes: list[Pipeline], last_run: dict,
+                   now: Optional[datetime] = None) -> list[str]:
+    """Run each PSWS pipeline's report-only reconcile when it is due.
+
+    Ruling R13: the after-send re-check is the daemon's tick, not part of
+    ``ship()``.  A PSWS pipeline is due when it holds no queued deliverable
+    (the pump has recorded its acks and retries) and its last run here lies
+    24 h or more back.  ``last_run`` (pipeline name -> datetime) lives in
+    memory only, so a restart may run it once early.  A failure, raised or
+    a failed listing, is logged and still counts as the day's run.  Returns
+    the names it ran.
+    """
+    from .transports.psws_magnetometer import PswsDatasetSftp
+
+    now = now or datetime.now(timezone.utc)
+    ran: list[str] = []
+    for p in pipes:
+        if not isinstance(p.transport, PswsDatasetSftp):
+            continue
+        prev = last_run.get(p.name)
+        if prev is not None and now - prev < RECONCILE_EVERY:
+            continue
+        try:
+            if p.watermark.deliverable_count(p.name) > 0:
+                continue
+        except Exception:
+            logger.warning("daemon: reconcile of %s skipped: cannot count "
+                           "its deliverables", p.name, exc_info=True)
+            continue
+        last_run[p.name] = now
+        ran.append(p.name)
+        try:
+            got = p.transport.reconcile(p.identity)
+        except Exception:
+            logger.warning("daemon: reconcile of %s failed", p.name,
+                           exc_info=True)
+            continue
+        if got is None:
+            logger.warning("daemon: reconcile of %s: listing failed: %s",
+                           p.name, p.transport.last_reconcile_error
+                           or "no diagnosis")
+        else:
+            bad = [d for d, v in got if v.verdict != "arrived"]
+            named = ", ".join(bad[:3]) + (
+                f", +{len(bad) - 3} more" if len(bad) > 3 else "")
+            logger.info("daemon: reconcile of %s: %d dataset(s) checked, "
+                        "%d not arrived%s", p.name, len(got), len(bad),
+                        f" ({named})" if bad else "")
+    return ran
+
+
 def _new_uploader(pipelines: list[Pipeline], **kw) -> Uploader:
     """The daemon's Uploader: every pipeline on its own thread, even a lone
     one, since a rebuild may add a second (a pipeline never moves thread)."""
@@ -1028,6 +1082,7 @@ def run(manifest_path: str | Path = _DEFAULT_MANIFEST,
 
     hup_pending = False
     last_failure: Optional[tuple[str, str]] = None
+    reconciled: dict = {}  # pipeline name -> last reconcile (memory only)
     while not stop.is_set():
         wake.wait(interval)
         wake.clear()
@@ -1065,6 +1120,12 @@ def run(manifest_path: str | Path = _DEFAULT_MANIFEST,
             uploader.pump()
         except Exception:
             logger.exception("daemon: error in pump loop")
+        # After the pump has recorded its acks: the daily, report-only
+        # re-check of each PSWS pipeline (ruling R13).
+        try:
+            reconcile_tick(uploader.pipelines, reconciled)
+        except Exception:
+            logger.exception("daemon: reconcile tick failed")
 
     _sd_notify(b"STOPPING=1")
     if listener is not None:
