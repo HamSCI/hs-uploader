@@ -78,7 +78,7 @@ def test_v0_store_runs_every_migration_in_order(tmp_path, capsys):
     db = _v0_store(tmp_path)
     assert main(["migrate", "--db", str(db)]) == 0
     out = capsys.readouterr().out
-    pos = [out.index(f"applied {n}:") for n in (1, 2, 3)]
+    pos = [out.index(f"applied {n}:") for n in (1, 2, 3, 4)]
     assert pos == sorted(pos)
     assert _user_version(db) == 4
 

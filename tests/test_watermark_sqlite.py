@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from hs_uploader.watermark import Deliverable, SqliteWatermarkStore
+from hs_uploader.watermark import Deliverable, SqliteWatermarkStore, schema
 
 
 def _lexical(new: bytes, stored: bytes) -> bool:
@@ -257,13 +257,7 @@ def test_v3_store_skips_new_writes(tmp_path):
     store = SqliteWatermarkStore(tmp_path / "wm.db")
     _make_v3(store)
     assert not store.supports_deliveries
-    store._conn.execute(
-        "CREATE TABLE deliveries (pipeline TEXT NOT NULL, dataset TEXT NOT "
-        "NULL, dest_id TEXT NOT NULL DEFAULT '', files TEXT NOT NULL, "
-        "sent_at TEXT NOT NULL, verdict TEXT NOT NULL DEFAULT '', detail "
-        "TEXT NOT NULL DEFAULT '', checked_at TEXT NOT NULL DEFAULT '', "
-        "check_verdict TEXT NOT NULL DEFAULT '', PRIMARY KEY (pipeline, "
-        "dataset))")
+    store._conn.execute(schema._V4_DELIVERIES_DDL)
     store._conn.commit()
     store.record_delivery(pipeline="p", dataset="d", dest_id="x",
                           files=[("/f", 1)], sent_at="t", verdict="sent")

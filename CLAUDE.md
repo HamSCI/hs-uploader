@@ -482,11 +482,11 @@ the ordered `MIGRATIONS`, and `migrate(path, *, check=False, ctx=MigrateContext(
 - Version 3 adds `attempts.pipeline` and `attempts.client` (`TEXT
   NOT NULL DEFAULT ''`) and creates `last_send(client, pipeline, outcome,
   ts, records)`, keyed on `(client, pipeline)`.  It changes no old row.
-  `SCHEMA_VERSION` is 4.  `--check` previews the producer-key fill
+  `--check` previews the producer-key fill
   unless a pending migration 2 will do the copy itself.
 - Version 4 adds `attempts.artifact`, `sha256` and `server` (`TEXT NOT NULL
   DEFAULT ''`) and creates `deliveries`, keyed on `(pipeline, dataset)`.
-  Below version 4, `record_delivery` and `record_check` write nothing.
+  `SCHEMA_VERSION` is 4.  Below version 4, `record_delivery` and `record_check` write nothing.
 - `SqliteWatermarkStore.record_attempt` writes the version-3 columns and
   upserts `last_send` (acked and partial_ack only, one transaction with
   the attempt row) only when the cached version is 3 or above.  The store
