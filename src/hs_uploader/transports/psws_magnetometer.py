@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
@@ -297,13 +298,12 @@ class PswsMagnetometerSftp:
         # A non-home data directory (e.g. addMAG's magData/) is ensured
         # first; ``-mkdir`` tolerates "already exists".
         # One walk: the puts and the listing check share this snapshot.
-        plan = self._plan(dataset_path, dataset_name)
-        if not plan:
+        planned = self._planned_files(dataset_path, dataset_name)
+        if not planned:
             return Outcome.permanent_failure(f"empty dataset: {dataset_name}")
-        planned = [(r, n) for _l, r, n in plan]
         batch_lines = [f'-mkdir "{self.remote_path}"'] if self.remote_path else []
         if is_dir:
-            batch_lines += self._dir_put_lines(dataset_path, dataset_name, plan)
+            batch_lines += self._dir_put_lines(dataset_path, dataset_name, planned)
         else:
             remote_zip = self._remote_path(dataset_path.name)
             batch_lines += [
@@ -438,38 +438,31 @@ class PswsMagnetometerSftp:
             results.append((row.dataset, result))
         return results
 
-    def _plan(
+    def _planned_files(
         self, dataset_path: Path, dataset_name: str
-    ) -> list[tuple[Path, str, int]]:
-        """(local file, remote path, size) for every file the put lines send.
+    ) -> list[tuple[str, int]]:
+        """(remote path, size) for each file this send puts on the server.
 
-        The one builder behind both the puts and the listing check, so the
-        two cannot spell a remote path differently.
+        The one planning function: it walks the dataset once, and the puts,
+        the mkdirs and the listing check all derive from its result, so
+        none can spell a path differently or see a later snapshot.
         """
         if not dataset_path.is_dir():
             return [(
-                dataset_path,
                 self._remote_path(dataset_path.name),
                 dataset_path.stat().st_size,
             )]
         base = self._remote_path(dataset_name)
-        plan: list[tuple[Path, str, int]] = []
+        plan: list[tuple[str, int]] = []
         for root, dirs, files in os.walk(dataset_path):
             dirs.sort()
             rel = os.path.relpath(root, dataset_path)
             remote_dir = base if rel == "." else f"{base}/{rel}"
             for f in sorted(files):
-                local_file = Path(root) / f
                 plan.append(
-                    (local_file, f"{remote_dir}/{f}", local_file.stat().st_size)
+                    (f"{remote_dir}/{f}", (Path(root) / f).stat().st_size)
                 )
         return plan
-
-    def _planned_files(
-        self, dataset_path: Path, dataset_name: str
-    ) -> list[tuple[str, int]]:
-        """(remote path, size) for each file this send puts on the server."""
-        return [(r, n) for _l, r, n in self._plan(dataset_path, dataset_name)]
 
     def _record_delivery(self, dataset_name, planned, sent_at, result) -> None:
         log = self.delivery_log
@@ -494,26 +487,27 @@ class PswsMagnetometerSftp:
 
     def _dir_put_lines(
         self, local_path: Path, remote_name: str,
-        plan: list[tuple[Path, str, int]],
+        planned: list[tuple[str, int]],
     ) -> list[str]:
-        """Recursive ``mkdir``/``put`` batch for a directory dataset.
+        """``mkdir``/``put`` batch for a directory dataset, from the plan.
 
-        Deterministic (sorted) walk, mirroring the original GRAPE
-        ``SFTPUpload._build_sftp_put_commands`` but with every path
-        quoted so names with spaces are safe.  The puts come from
-        ``plan``, the same snapshot the listing check uses.
+        Every ``-mkdir`` is the base dir or an ancestor of a planned file,
+        sorted parents-first; empty subdirectories carry nothing to verify
+        and are not created.  Paths are quoted so names with spaces are safe.
         """
         # ``-mkdir`` ignores "already exists" so re-uploads/retries don't
         # abort the batch; ``put`` stays strict so transfer errors surface.
         base = self._remote_path(remote_name)
-        lines = [f'-mkdir "{base}"']
-        for root, dirs, _files in os.walk(local_path):
-            dirs.sort()
-            rel = os.path.relpath(root, local_path)
-            remote_dir = base if rel == "." else f"{base}/{rel}"
-            for d in sorted(dirs):
-                lines.append(f'-mkdir "{remote_dir}/{d}"')
-        lines += [f'put "{local}" "{remote}"' for local, remote, _n in plan]
+        dirs = {base}
+        for remote, _size in planned:
+            d = posixpath.dirname(remote)
+            while d != base and d.startswith(base + "/"):
+                dirs.add(d)
+                d = posixpath.dirname(d)
+        lines = [f'-mkdir "{d}"' for d in sorted(dirs)]
+        for remote, _size in planned:
+            local = local_path / posixpath.relpath(remote, base)
+            lines.append(f'put "{local}" "{remote}"')
         return lines
 
     def _remote_path(self, leaf: str) -> str:

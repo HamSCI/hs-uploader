@@ -846,3 +846,21 @@ def test_ship_ignores_a_reconcile_that_raises(tmp_path):
     t.reconcile = MagicMock(side_effect=RuntimeError("boom"))
     with patch("subprocess.run", side_effect=FakeSftp()):
         assert _send(t, rec).kind == "acked"
+
+
+def test_mkdirs_derive_from_the_plan_not_a_second_walk(tmp_path):
+    ds, rec = _grape_dataset(tmp_path)
+    (ds / "empty").mkdir()  # an empty subdirectory carries nothing to verify
+    t = PswsMagnetometerSftp(instrument_id="367", table="grape.dataset")
+    planned = t._planned_files(ds, ds.name)
+    # A directory that appears after planning is in no line.
+    (ds / "late").mkdir()
+    (ds / "late" / "x.bin").write_bytes(b"x")
+    lines = t._dir_put_lines(ds, ds.name, planned)
+    assert not [l for l in lines if "late" in l or "empty" in l]
+    mk = [l[len('-mkdir "'):-1] for l in lines if l.startswith("-mkdir")]
+    puts = [l.rsplit('" "', 1)[1][:-1] for l in lines if l.startswith("put")]
+    assert mk == sorted(mk)
+    for d in mk:
+        assert any(p == d or p.startswith(d + "/") for p in puts)
+    assert all(posixpath.dirname(p) in mk for p in puts)
