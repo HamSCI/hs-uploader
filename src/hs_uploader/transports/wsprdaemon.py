@@ -47,6 +47,7 @@ from typing import Iterable, List, Optional, Sequence
 
 from ..core import BatchPolicy, Outcome, RecordBatch
 from .. import wspr_modes
+from .wsprdaemon_receipts import receipts_dir, reconcile_receipts
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +314,92 @@ def _sent(outcome: Outcome, data: bytes, name: str, server: str) -> Outcome:
         outcome, n_bytes=len(data), artifact=name,
         sha256=hashlib.sha256(data).hexdigest(), server=server,
     )
+
+
+def _utcnow() -> _dt.datetime:
+    """The send clock (patched in tests)."""
+    return _dt.datetime.now(_dt.timezone.utc)
+
+
+class _NoIdentity:
+    """Stands in for a StationIdentity when a fetch is given none: the
+    login comes from ``sftp_user``/``upload_id``, and no key is passed."""
+
+    ssh_key_file = None
+
+    def __init__(self, user: str):
+        self.call = user
+
+    def public_key(self) -> str:  # pragma: no cover - never shipped
+        return ""
+
+
+class _ReceiptsMixin:
+    """Send records and gateway-receipt reconcile, shared by both legs.
+
+    ``build_entry`` sets ``delivery_log`` (the watermark store) and
+    ``delivery_pipeline``.  Below store version 5 nothing is recorded,
+    so a station whose gateway publishes no receipts ships as before.
+    """
+
+    delivery_log = None
+    delivery_pipeline: Optional[str] = None
+    last_reconcile_error: str = ""
+
+    def _record_send(self, outcome: Outcome, *,
+                     remote_path: Optional[str] = None) -> None:
+        log = self.delivery_log
+        if (log is None or not outcome.succeeded or not outcome.sha256
+                or not getattr(log, "supports_receipts", False)):
+            return
+        path = self.remote_path if remote_path is None else remote_path
+        try:
+            log.record_delivery(
+                pipeline=self.delivery_pipeline or self.name,
+                dataset=outcome.artifact,
+                dest_id=outcome.server,
+                files=[(f"{path}/{outcome.artifact}", outcome.n_bytes)],
+                sent_at=_utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                verdict="sent",
+                sha256=outcome.sha256,
+            )
+        except Exception:  # a log failure must not fail a send
+            logger.warning("%s: could not record delivery of %s",
+                           type(self).__name__, outcome.artifact,
+                           exc_info=True)
+
+    def _fetch_for(self, dest_id: str, days: list[str], identity):
+        return self.fetch_receipts(dest_id, days)
+
+    def reconcile(
+        self, identity, *, days: int = 7,
+        now: Optional[_dt.datetime] = None,
+    ) -> Optional[list[tuple[str, str]]]:
+        """Judge the last ``days`` days of sends against gateway receipts.
+
+        Returns [] with no store (or one below version 5) or no sends;
+        None when every gateway's fetch failed, with the diagnosis in
+        ``last_reconcile_error``.  Sends nothing.
+        """
+        self.last_reconcile_error = ""
+        self._fetch_errors: list[str] = []
+        got = reconcile_receipts(
+            self.delivery_log, self.delivery_pipeline or self.name,
+            lambda dest, ds: self._fetch_for(dest, ds, identity),
+            days=days, now=now,
+        )
+        if got is None:
+            self.last_reconcile_error = (
+                "; ".join(self._fetch_errors)
+                or "receipt fetch failed on every gateway")
+            logger.warning("%s: reconcile: %s", type(self).__name__,
+                           self.last_reconcile_error)
+        return got
+
+    def _fetch_failed(self, why: str) -> None:
+        errs = getattr(self, "_fetch_errors", None)
+        if errs is not None:
+            errs.append(why)
 
 
 def _client_info_bytes(reporter_id: str, ssh_pubkey: str) -> bytes:
@@ -1024,7 +1111,7 @@ def build_wsprdaemon_tar_from_records(
 # ---------- SFTP transport ----------
 
 
-class WsprdaemonTarSftp:
+class WsprdaemonTarSftp(_ReceiptsMixin):
     """Ships a bzip2 tar of WSPR spot/noise files to wsprdaemon.org via
     SFTP using ``.part``-then-rename.
 
@@ -1077,9 +1164,16 @@ class WsprdaemonTarSftp:
         psk_reporter: Optional[tuple[str, str]] = None,
         tar_tag: Optional[str] = None,
         receivers: Optional[Sequence[str]] = None,
+        reconcile_timeout_sec: int = 300,
     ):
         self.tar_tag = check_tar_tag(tar_tag)
         self.servers = list(servers)
+        # The receipt fetch runs on the daemon's main loop; bound it.
+        self.reconcile_timeout_sec = reconcile_timeout_sec
+        # Set by ``build_entry``: the watermark store and pipeline name.
+        self.delivery_log = None
+        self.delivery_pipeline: Optional[str] = None
+        self.last_reconcile_error = ""
         # Station-level: ask the WD servers to post our WSPR spots to
         # wsprnet.org.  None = say nothing, which leaves whatever the
         # server already believes untouched.
@@ -1159,11 +1253,17 @@ class WsprdaemonTarSftp:
                 "attempting FTP fallback (will include client_upload_info.txt "
                 "so the gateway can auto-provision SFTP for the next cycle)"
             )
-            return self.fallback_ftp.ship(batch, identity)
+            # Recorded here, once, under this pipeline; the fallback's
+            # own ship would record it again if it had a log.
+            outcome = self.fallback_ftp._ship(batch, identity)
+            self._record_send(outcome,
+                              remote_path=self.fallback_ftp.remote_path)
+            return outcome
         # On a successful ship, carry the wire size so the shim can
         # report the per-cycle tar byte count in its journal line.
         if outcome.succeeded and tar_bytes is not None:
-            return _sent(outcome, tar_bytes, tar_name, server)
+            outcome = _sent(outcome, tar_bytes, tar_name, server)
+            self._record_send(outcome)
         return outcome
 
     def serialize_for_retry(self, batch: RecordBatch, identity) -> bytes:
@@ -1230,8 +1330,53 @@ class WsprdaemonTarSftp:
         tar_name = self._tar_name(identity, tar_bytes=payload_blob)
         outcome, server = self._upload_tar(payload_blob, tar_name, identity)
         if outcome.succeeded:
-            return _sent(outcome, payload_blob, tar_name, server)
+            outcome = _sent(outcome, payload_blob, tar_name, server)
+            self._record_send(outcome)
         return outcome
+
+    # -- gateway receipts --
+
+    def _fetch_for(self, dest_id: str, days: list[str], identity):
+        if dest_id.startswith("ftp:"):
+            if self.fallback_ftp is None:
+                self._fetch_failed(f"{dest_id}: no FTP fallback configured")
+                return None
+            got = self.fallback_ftp.fetch_receipts(dest_id, days)
+            if got is None:
+                self._fetch_failed(
+                    self.fallback_ftp.last_reconcile_error
+                    or f"{dest_id}: receipt fetch failed")
+            return got
+        return self.fetch_receipts(dest_id, days, identity=identity)
+
+    def fetch_receipts(self, server: str, days: list[str],
+                       identity=None) -> Optional[dict[str, str]]:
+        """Read ``<receipts>/<day>.tsv`` for each day in one sftp session.
+
+        Same login, key and ssh options as the put.  A day the gateway
+        has no file for is absent from the result; None when the session
+        failed (rc != 0).
+        """
+        rdir = receipts_dir(self.remote_path)
+        with tempfile.TemporaryDirectory(prefix="wd-receipts-") as tmp:
+            lines = [f"-get {rdir}/{d}.tsv {tmp}/{d}.tsv" for d in days]
+            batch = ("\n".join(lines + ["quit"]) + "\n").encode()
+            if identity is None:
+                identity = _NoIdentity(self.sftp_user_override
+                                       or self.upload_id or "")
+            rc, out = self._run_sftp(server, batch, identity,
+                                     timeout=self.reconcile_timeout_sec)
+            if rc != 0:
+                why = f"{server}: sftp rc={rc}: {out.strip()[-200:]}"
+                self._fetch_failed(why)
+                logger.warning("WsprdaemonTarSftp: receipt fetch %s", why)
+                return None
+            got: dict[str, str] = {}
+            for d in days:
+                f = Path(tmp) / f"{d}.tsv"
+                if f.is_file():
+                    got[d] = f.read_bytes().decode("utf-8", errors="replace")
+            return got
 
     # -- internals --
 
@@ -1341,7 +1486,10 @@ class WsprdaemonTarSftp:
         identity,
         extra_opts: Optional[list[str]] = None,
         multiplex: bool = True,
+        timeout: Optional[float] = None,
     ) -> tuple[int, str]:
+        if timeout is None:
+            timeout = self.xfer_timeout_sec
         cmd = [
             "sftp", "-b", "-",
             "-o", "BatchMode=yes",
@@ -1355,14 +1503,15 @@ class WsprdaemonTarSftp:
             "-o", f"UserKnownHostsFile={self.known_hosts_file}",
             "-o", "GlobalKnownHostsFile=/dev/null",
             "-o", "StrictHostKeyChecking=accept-new",
+            # A dead link shows within ~90 s instead of hanging to timeout.
+            "-o", f"ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL}",
+            "-o", f"ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}",
         ]
         if multiplex and self._ssh_control_path:
             cmd += [
                 "-o", "ControlMaster=auto",
                 "-o", f"ControlPath={self._ssh_control_path}",
                 "-o", f"ControlPersist={SSH_CONTROL_PERSIST}",
-                "-o", f"ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL}",
-                "-o", f"ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}",
             ]
         if identity.ssh_key_file:
             cmd += ["-i", identity.ssh_key_file]
@@ -1374,7 +1523,7 @@ class WsprdaemonTarSftp:
                 cmd,
                 input=batch_cmd,
                 capture_output=True,
-                timeout=self.xfer_timeout_sec,
+                timeout=timeout,
             )
             return result.returncode, (
                 result.stdout + result.stderr
@@ -1410,7 +1559,7 @@ class WsprdaemonTarSftp:
 # ---------- FTP fallback transport ----------
 
 
-class WsprdaemonTarFtp:
+class WsprdaemonTarFtp(_ReceiptsMixin):
     """FTP fallback to wsprdaemon.org gateways.
 
     Identical tar layout to ``WsprdaemonTarSftp`` but with
@@ -1450,9 +1599,16 @@ class WsprdaemonTarFtp:
         psk_reporter: Optional[tuple[str, str]] = None,
         tar_tag: Optional[str] = None,
         receivers: Optional[Sequence[str]] = None,
+        reconcile_timeout_sec: int = 300,
     ):
         self.tar_tag = check_tar_tag(tar_tag)
         self.servers = list(servers)
+        # The receipt fetch runs on the daemon's main loop; bound it.
+        self.reconcile_timeout_sec = reconcile_timeout_sec
+        # Set by ``build_entry``: the watermark store and pipeline name.
+        self.delivery_log = None
+        self.delivery_pipeline: Optional[str] = None
+        self.last_reconcile_error = ""
         self.forward_to_wsprnet = forward_to_wsprnet
         self.wsprnet_reporter = wsprnet_reporter
         self.psk_reporter = psk_reporter
@@ -1488,6 +1644,12 @@ class WsprdaemonTarFtp:
         return BatchPolicy(max_records=10_000)
 
     def ship(self, batch: RecordBatch, identity) -> Outcome:
+        outcome = self._ship(batch, identity)
+        self._record_send(outcome)
+        return outcome
+
+    def _ship(self, batch: RecordBatch, identity) -> Outcome:
+        """Ship without recording (the SFTP leg records its fallback)."""
         if self.tar_tag is None and _has_sigmondb(batch):
             return Outcome.permanent_failure(_UNTAGGED_MSG)
         try:
@@ -1559,8 +1721,43 @@ class WsprdaemonTarFtp:
         return None
 
     def replay(self, payload_blob: bytes, identity) -> Outcome:
-        return self._upload(
+        outcome = self._upload(
             payload_blob, self._tar_name(identity, tar_bytes=payload_blob))
+        self._record_send(outcome)
+        return outcome
+
+    def fetch_receipts(self, server: str,
+                       days: list[str]) -> Optional[dict[str, str]]:
+        """RETR ``<receipts>/<day>.tsv`` for each day from ``ftp:<host>``.
+
+        A 550 (no such file) leaves the day out; a connection or login
+        error returns None.
+        """
+        import ftplib
+        host = server[4:] if server.startswith("ftp:") else server
+        rdir = receipts_dir(self.remote_path)
+        got: dict[str, str] = {}
+        try:
+            with ftplib.FTP(timeout=self.reconcile_timeout_sec) as ftp:
+                ftp.connect(host)
+                ftp.login(user=self.ftp_user, passwd=self._password())
+                ftp.set_pasv(True)
+                for d in days:
+                    buf = io.BytesIO()
+                    try:
+                        ftp.retrbinary(f"RETR {rdir}/{d}.tsv", buf.write)
+                    except ftplib.error_perm as exc:
+                        if str(exc).startswith("550"):
+                            continue
+                        raise
+                    got[d] = buf.getvalue().decode("utf-8", errors="replace")
+        except (ftplib.Error, OSError) as exc:
+            why = f"{server}: {exc}"
+            self.last_reconcile_error = why
+            self._fetch_failed(why)
+            logger.warning("WsprdaemonTarFtp: receipt fetch %s", why)
+            return None
+        return got
 
     # -- internals --
 
