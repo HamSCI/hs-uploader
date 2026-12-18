@@ -798,8 +798,18 @@ def test_reconcile_session_failure_records_nothing(tmp_path):
     fake.fail_call = len(fake.inputs) + 1
     fake.remote.clear()  # a recorded check would now read missing
     with patch("subprocess.run", side_effect=fake):
-        assert t.reconcile(_ident()) == []
+        assert t.reconcile(_ident()) is None
+    assert "publickey" in t.last_reconcile_error
     assert store.deliveries(t.name, "")[0].check_verdict == "arrived"
+
+
+def test_reconcile_dry_run_sends_nothing(tmp_path):
+    t, store, fake, z = _sent(tmp_path)
+    t.dry_run = True
+    before = len(fake.inputs)
+    with patch("subprocess.run", side_effect=fake):
+        assert t.reconcile(_ident()) == []
+    assert len(fake.inputs) == before
 
 
 def test_reconcile_lists_each_dir_once_in_one_session(tmp_path):

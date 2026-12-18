@@ -214,6 +214,8 @@ class PswsMagnetometerSftp:
         # Set by ``build_entry`` to the manifest pipeline name, which the
         # backlog report, dead letters and ``reconcile --pipeline`` key on.
         self.delivery_pipeline: Optional[str] = None
+        # Why the last reconcile listing failed; "" when it did not.
+        self.last_reconcile_error = ""
 
     # ---- Transport protocol ------------------------------------------------
 
@@ -393,18 +395,22 @@ class PswsMagnetometerSftp:
 
     def reconcile(
         self, identity, *, days: int = 7, now: Optional[datetime] = None
-    ) -> list[tuple[str, ListingVerdict]]:
+    ) -> Optional[list[tuple[str, ListingVerdict]]]:
         """Re-list the last ``days`` days of sends and record a check verdict.
 
         One sftp session lists every distinct directory of the stored
         deliveries; each dataset's stored (path, size) list is compared
         with that listing.  Reports only: it sends nothing, creates no
-        trigger and changes no send's outcome.  Returns [] when there is no
-        store, the store is below version 4, nothing was sent in the window,
-        or the session fails (nothing is recorded then).
+        trigger and changes no send's outcome.  Returns [] when there is
+        nothing to check (no store, a store below version 4, a dry run, or
+        no send in the window).  Returns None when the listing session
+        failed; nothing is recorded then and ``last_reconcile_error`` holds
+        the diagnosis.
         """
+        self.last_reconcile_error = ""
         log = self.delivery_log
-        if log is None or not getattr(log, "supports_deliveries", False):
+        if self.dry_run or log is None or not getattr(
+                log, "supports_deliveries", False):
             return []
         now = now or datetime.now(timezone.utc)
         fmt = "%Y-%m-%dT%H:%M:%SZ"
@@ -421,11 +427,12 @@ class PswsMagnetometerSftp:
         user = self._sftp_user(identity)
         rc, output = self._run_sftp(user, self._ssh_key(identity), batch_input)
         if rc != 0:
+            self.last_reconcile_error = _diagnose(output)
             logger.warning(
                 "PswsDatasetSftp: reconcile listing rc=%d: %s",
-                rc, _diagnose(output),
+                rc, self.last_reconcile_error,
             )
-            return []
+            return None
         seen = parse_ls_l(output)
         checked_at = now.astimezone(timezone.utc).strftime(fmt)
         results: list[tuple[str, ListingVerdict]] = []

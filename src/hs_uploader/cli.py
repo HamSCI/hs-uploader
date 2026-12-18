@@ -654,18 +654,29 @@ def _cmd_reconcile(args, store: SqliteWatermarkStore) -> int:
         print(f"hs-uploader: cannot read {args.manifest}: {exc}",
               file=sys.stderr)
         return 2
+    # A discard-wrapped PSWS pipeline is skipped on purpose: nothing was shipped.
     psws = [p for p in pipes if isinstance(p.transport, PswsDatasetSftp)
             and args.pipeline in (None, p.name)]
     if not psws:
         print("hs-uploader reconcile: no PSWS pipeline to check")
         return 0
-    bad = False
+    bad = failed = False
     for p in psws:
-        for dataset, result in p.transport.reconcile(p.identity,
-                                                     days=args.days):
+        try:
+            got = p.transport.reconcile(p.identity, days=args.days)
+        except Exception as exc:  # noqa: BLE001 -- never a traceback
+            print(f"{p.name} reconcile error: {exc}")
+            failed = True
+            continue
+        if got is None:
+            diag = (p.transport.last_reconcile_error or "no diagnosis")
+            print(f"{p.name} listing failed: {diag.splitlines()[0]}")
+            failed = True
+            continue
+        for dataset, result in got:
             print(f"{p.name} {dataset} {result.verdict} {result.reason()}")
             bad = bad or result.verdict != "arrived"
-    return 1 if bad else 0
+    return 2 if failed else (1 if bad else 0)
 
 
 def _cmd_peek(args, store: SqliteWatermarkStore) -> int:

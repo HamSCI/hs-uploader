@@ -399,7 +399,7 @@ def _psws_manifest(tmp_path: Path) -> Path:
     return m
 
 
-def _reconcile_run(tmp_path, listed: bool):
+def _reconcile_run(tmp_path, listed: bool, fail=False):
     import sys
     from datetime import datetime, timezone
     from unittest.mock import patch
@@ -413,7 +413,7 @@ def _reconcile_run(tmp_path, listed: bool):
         sent_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         verdict="arrived")
     store.close()
-    fake = FakeSftp()
+    fake = FakeSftp(fail_call=1 if fail else None)
     if listed:
         fake.remote["magData/OBS2026-08-11T00:00.zip"] = 4
     man = _psws_manifest(tmp_path)
@@ -439,3 +439,19 @@ def test_cli_reconcile_without_psws_pipeline(tmp_path, capsys):
                "--manifest", str(man)])
     assert rc == 0
     assert "no PSWS pipeline" in capsys.readouterr().out
+
+
+def test_cli_reconcile_listing_failure_exits_2(tmp_path, capsys):
+    assert _reconcile_run(tmp_path, listed=True, fail=True) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("mag-psws listing failed: ")
+    assert "publickey" in out
+
+
+def test_cli_reconcile_unexpected_error_is_not_a_traceback(tmp_path, capsys):
+    from unittest.mock import patch
+    from hs_uploader.transports.psws_magnetometer import PswsDatasetSftp
+    with patch.object(PswsDatasetSftp, "reconcile",
+                      side_effect=ValueError("bad row")):
+        assert _reconcile_run(tmp_path, listed=True) == 2
+    assert "mag-psws reconcile error: bad row" in capsys.readouterr().out
