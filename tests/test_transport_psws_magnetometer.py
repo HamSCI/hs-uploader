@@ -637,6 +637,63 @@ def test_build_entry_hands_the_store_to_the_transport(tmp_path):
     }
     pipe = build_entry(entry, base_identity={}, watermark=store)
     assert pipe.transport.delivery_log is store
+    assert pipe.transport.delivery_pipeline == "mag-psws"
+
+
+def test_built_pipeline_records_delivery_under_manifest_name(tmp_path):
+    from hs_uploader.pipeline_factory import build_entry
+    store = _store(tmp_path)
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    entry = {
+        "name": "mag-psws",
+        "source": {"type": "filetree", "root": str(tmp_path),
+                   "pattern": "*.zip", "table": TABLE},
+        "transport": {"type": "psws_dataset", "instrument_id": "372",
+                      "remote_path": "magData", "trigger_path": ""},
+    }
+    pipe = build_entry(entry, base_identity={}, watermark=store)
+    with patch("subprocess.run", side_effect=FakeSftp()):
+        assert _send(pipe.transport, rec).kind == "acked"
+    rows = store.deliveries("mag-psws", "")
+    assert len(rows) == 1 and rows[0].dest_id == pipe.transport.name
+
+
+def test_empty_dataset_is_permanent_failure_before_any_sftp(tmp_path):
+    ds = tmp_path / "OBS2026-06-28T00-00"
+    ds.mkdir()
+    rec = Record(table="grape.dataset", time=datetime.now(tz=timezone.utc),
+                 columns={}, payload_path=ds)
+    t = PswsMagnetometerSftp(instrument_id="367", table="grape.dataset")
+    fake = FakeSftp()
+    with patch("subprocess.run", side_effect=fake):
+        outcome = _send(t, rec)
+    assert outcome.kind == "permanent"
+    assert outcome.reason.startswith("empty dataset: OBS2026-06-28T00-00")
+    assert fake.inputs == []
+
+
+def test_arrived_then_failed_trigger_keeps_the_delivery_row(tmp_path):
+    z, rec = _zip_record(tmp_path, date="2026-08-11")
+    t = _mag_transport()
+    t.delivery_log = store = _store(tmp_path)
+    fake = FakeSftp(fail_call=2)
+    with patch("subprocess.run", side_effect=fake):
+        assert _send(t, rec).kind == "retry_later"
+    rows = store.deliveries(t.name, "")
+    assert [r.verdict for r in rows] == ["arrived"]
+
+
+def test_dir_dataset_missing_subdir_file_is_named(tmp_path):
+    ds, rec = _grape_dataset(tmp_path)
+    t = PswsMagnetometerSftp(instrument_id="367", table="grape.dataset")
+    gone = "OBS2026-06-28T00-00/ch0/data@0.bin"
+    fake = FakeSftp(drop={gone})
+    with patch("subprocess.run", side_effect=fake):
+        outcome = _send(t, rec)
+    assert outcome.kind == "retry_later"
+    assert outcome.reason.startswith("psws listing: missing 1")
+    assert gone in outcome.reason
+    assert fake.triggers == []
 
 
 def test_persistent_missing_dead_letters(tmp_path):

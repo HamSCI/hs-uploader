@@ -205,6 +205,9 @@ class PswsMagnetometerSftp:
         self.name = name or f"psws-sftp:{host}:{instrument_id}"
         # Set by ``build_entry`` to the watermark store; records each send.
         self.delivery_log = None
+        # Set by ``build_entry`` to the manifest pipeline name, which the
+        # backlog report, dead letters and ``reconcile --pipeline`` key on.
+        self.delivery_pipeline: Optional[str] = None
 
     # ---- Transport protocol ------------------------------------------------
 
@@ -288,9 +291,14 @@ class PswsMagnetometerSftp:
 
         # A non-home data directory (e.g. addMAG's magData/) is ensured
         # first; ``-mkdir`` tolerates "already exists".
+        # One walk: the puts and the listing check share this snapshot.
+        plan = self._plan(dataset_path, dataset_name)
+        if not plan:
+            return Outcome.permanent_failure(f"empty dataset: {dataset_name}")
+        planned = [(r, n) for _l, r, n in plan]
         batch_lines = [f'-mkdir "{self.remote_path}"'] if self.remote_path else []
         if is_dir:
-            batch_lines += self._dir_put_lines(dataset_path, dataset_name)
+            batch_lines += self._dir_put_lines(dataset_path, dataset_name, plan)
         else:
             remote_zip = self._remote_path(dataset_path.name)
             batch_lines += [
@@ -304,7 +312,6 @@ class PswsMagnetometerSftp:
             ]
         # Session 1 ends with a listing of every directory we sent into.
         # A top-level dir is "", listed with a bare ``ls -l``.
-        planned = self._planned_files(dataset_path, dataset_name)
         dirs = remote_dirs(planned)
         for d in dirs:
             batch_lines.append(f'ls -l "{d}"' if d else "ls -l")
@@ -405,9 +412,8 @@ class PswsMagnetometerSftp:
             return
         try:
             log.record_delivery(
-                # The transport does not know its pipeline name; the
-                # orchestrator's dest_id is this transport's ``name``.
-                pipeline=self.name,
+                # dest_id is what the orchestrator uses: the transport name.
+                pipeline=self.delivery_pipeline or self.name,
                 dataset=dataset_name,
                 dest_id=self.name,
                 files=planned,
@@ -421,26 +427,28 @@ class PswsMagnetometerSftp:
                 dataset_name, exc_info=True,
             )
 
-    def _dir_put_lines(self, local_path: Path, remote_name: str) -> list[str]:
+    def _dir_put_lines(
+        self, local_path: Path, remote_name: str,
+        plan: list[tuple[Path, str, int]],
+    ) -> list[str]:
         """Recursive ``mkdir``/``put`` batch for a directory dataset.
 
         Deterministic (sorted) walk, mirroring the original GRAPE
         ``SFTPUpload._build_sftp_put_commands`` but with every path
-        quoted so names with spaces are safe.
+        quoted so names with spaces are safe.  The puts come from
+        ``plan``, the same snapshot the listing check uses.
         """
         # ``-mkdir`` ignores "already exists" so re-uploads/retries don't
         # abort the batch; ``put`` stays strict so transfer errors surface.
         base = self._remote_path(remote_name)
         lines = [f'-mkdir "{base}"']
-        puts = {r: l for l, r, _n in self._plan(local_path, remote_name)}
         for root, dirs, _files in os.walk(local_path):
             dirs.sort()
             rel = os.path.relpath(root, local_path)
             remote_dir = base if rel == "." else f"{base}/{rel}"
             for d in sorted(dirs):
                 lines.append(f'-mkdir "{remote_dir}/{d}"')
-            for f in sorted(_files):
-                lines.append(f'put "{puts[f"{remote_dir}/{f}"]}" "{remote_dir}/{f}"')
+        lines += [f'put "{local}" "{remote}"' for local, remote, _n in plan]
         return lines
 
     def _remote_path(self, leaf: str) -> str:

@@ -414,6 +414,8 @@ def build_entry(
     transport = wrap_if_discard(entry, _build_transport(entry["transport"]))
     if hasattr(transport, "delivery_log"):
         transport.delivery_log = watermark
+    if hasattr(transport, "delivery_pipeline"):
+        transport.delivery_pipeline = name
     identity = _identity(base_identity, entry.get("identity"))
     mrpp = entry.get("max_records_per_pump")
     pipe = Pipeline(
