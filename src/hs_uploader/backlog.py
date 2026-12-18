@@ -67,6 +67,17 @@ def _optional_rows(conn: sqlite3.Connection, sql: str) -> list:
         raise
 
 
+def _optional_schema_rows(conn: sqlite3.Connection, sql: str) -> list:
+    """Rows of ``sql``, or [] when its table or column does not exist.
+    A version-3 store lacks both ``deliveries`` and ``attempts.sha256``."""
+    try:
+        return list(conn.execute(sql))
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc) or "no such column" in str(exc):
+            return []
+        raise
+
+
 def summarize(watermark_db_path: Union[str, Path],
               now: Optional[datetime] = None) -> dict:
     """Summarize deliverable/dead-letter backlog + cursors, read-only.
@@ -80,7 +91,9 @@ def summarize(watermark_db_path: Union[str, Path],
                          "dead_letter_datasets": int,  # distinct payloads
                          "dead_letter_recent_datasets": int,
                          "dead_letter_newest": str | None,
-                         "client": str, "refused_reason": str}, ...],
+                         "client": str, "refused_reason": str,
+                         "arrival": {...}},  # optional, see below
+                        ...],
          "cursors": [{"source_id": ..., "dest_id": ..., "table_name": ...,
                        "last_ack": ..., "cursor_len": int,
                        "superseded_by": [new source ids; [] when live]}, ...],
@@ -96,6 +109,22 @@ def summarize(watermark_db_path: Union[str, Path],
     ``pipeline_state`` holds no rows, since orphans cannot then be told.
     ``last_send`` is top-level only; each per-pipeline dict keeps its keys.
     It is [] on a version-1 or version-2 store (spec 4.4).
+    ``arrival`` appears only on a pipeline already listed, and only when the
+    store can say whether its sends arrived:
+
+    * ``{"kind": "listing", "confirmed_through": <dataset> | None,
+      "unconfirmed": [<dataset>, ...]}`` for a pipeline with ``deliveries``
+      rows.  The latest verdict of a row is ``check_verdict`` when
+      ``checked_at`` is set, else ``verdict``.  ``confirmed_through`` names
+      the dataset with the greatest ``sent_at`` whose latest verdict reads
+      ``arrived`` (None when no row does).  ``unconfirmed`` holds every
+      dataset whose latest verdict reads ``missing`` or ``short``, oldest
+      ``sent_at`` first, without a limit.
+    * ``{"kind": "none"}`` for a pipeline with no ``deliveries`` rows whose
+      ``attempts`` carry a sha256 (tarball sends, no receipt log).
+    * no key otherwise, including on a version-3 store (no ``deliveries``
+      table, no ``attempts.sha256``); that never makes the summary unreadable.
+
     ``superseded_by`` reads ``superseded_keys`` (spec 4.5).
 
     ``pipelines`` is derived from the distinct pipeline names present
@@ -185,6 +214,14 @@ def summarize(watermark_db_path: Union[str, Path],
             last_send = [dict(r) for r in _optional_rows(
                 conn, "SELECT client, pipeline, outcome, ts, records "
                       "FROM last_send ORDER BY client, pipeline")]
+            # Arrival (handoff checks): both sources are absent on a
+            # version-3 store, which is a normal state, not an unreadable one.
+            delivery_rows = _optional_schema_rows(
+                conn, "SELECT pipeline, dataset, sent_at, verdict, "
+                      "checked_at, check_verdict FROM deliveries")
+            sha_pipelines = {r["pipeline"] for r in _optional_schema_rows(
+                conn, "SELECT DISTINCT pipeline FROM attempts "
+                      "WHERE sha256 != ''")}
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001 — deliberately catch-all
@@ -224,6 +261,24 @@ def summarize(watermark_db_path: Union[str, Path],
     # not started since the upgrade) "orphaned" cannot be told; count none.
     orphaned = sum(n for name, n in dead_letter_counts.items()
                    if name not in known) if known else 0
+    listing: dict = {}
+    for row in delivery_rows:
+        latest = row["check_verdict"] if row["checked_at"] else row["verdict"]
+        listing.setdefault(row["pipeline"], []).append(
+            (row["sent_at"], row["dataset"], latest))
+
+    def arrival(name: str) -> Optional[dict]:
+        rows = sorted(listing.get(name, ()))
+        if rows:
+            arrived = [d for _, d, v in rows if v == "arrived"]
+            return {"kind": "listing",
+                    "confirmed_through": arrived[-1] if arrived else None,
+                    "unconfirmed": [d for _, d, v in rows
+                                    if v in ("missing", "short")]}
+        if name in sha_pipelines:
+            return {"kind": "none"}
+        return None
+
     pipelines = [
         {
             "name": name,
@@ -241,6 +296,10 @@ def summarize(watermark_db_path: Union[str, Path],
         }
         for name in pipeline_names
     ]
+    for entry in pipelines:
+        found = arrival(entry["name"])
+        if found is not None:
+            entry["arrival"] = found
     return {"readable": True, "pipelines": pipelines, "cursors": cursors,
             "orphaned_dead_letters": orphaned, "last_send": last_send}
 

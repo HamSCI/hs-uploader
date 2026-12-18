@@ -467,6 +467,8 @@ V376_PIPELINE_KEYS = {
 ADDED_PIPELINE_KEYS = {
     # distinct datasets behind the dead letters, not the attempt count
     "dead_letter_datasets", "dead_letter_recent_datasets",
+    # absent unless the store can say whether sends arrived
+    "arrival",
 }
 
 
@@ -518,3 +520,116 @@ def test_last_send_reads_empty_when_the_table_is_absent(tmp_path):
     s._conn.commit()
     s.close()
     assert summarize(db)["last_send"] == []
+
+
+# ---- arrival: did the files reach the destination? ----
+
+def _arrival_store(db, pipelines=("psws",)):
+    s = SqliteWatermarkStore(db)
+    s.record_pipeline_states([(n, n, "") for n in pipelines])
+    return s
+
+
+def _deliver(s, dataset, sent_at, verdict, pipeline="psws"):
+    s.record_delivery(pipeline=pipeline, dataset=dataset, dest_id="d",
+                      files=[("f", 1)], sent_at=sent_at, verdict=verdict)
+
+
+def _arr_pipe(out, name):
+    return next(p for p in out["pipelines"] if p["name"] == name)
+
+
+def test_arrival_listing_confirmed_through(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    _deliver(s, "d1", "2026-12-01T00:00:00Z", "arrived")
+    _deliver(s, "d2", "2026-12-02T00:00:00Z", "arrived")
+    # sent verdict arrived, but the later check says missing: not confirmed
+    _deliver(s, "d3", "2026-12-03T00:00:00Z", "arrived")
+    s.record_check(pipeline="psws", dataset="d3",
+                   checked_at="2026-12-04T00:00:00Z", check_verdict="missing")
+    s.close()
+    arr = _arr_pipe(summarize(db), "psws")["arrival"]
+    assert arr["kind"] == "listing"
+    assert arr["confirmed_through"] == "d2"
+
+
+def test_arrival_confirmed_through_is_none_without_arrivals(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    _deliver(s, "d1", "2026-12-01T00:00:00Z", "missing")
+    s.close()
+    arr = _arr_pipe(summarize(db), "psws")["arrival"]
+    assert arr == {"kind": "listing", "confirmed_through": None,
+                   "unconfirmed": ["d1"]}
+
+
+def test_arrival_lists_unconfirmed(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    _deliver(s, "late", "2026-12-03T00:00:00Z", "short")
+    _deliver(s, "ok", "2026-12-02T00:00:00Z", "arrived")
+    _deliver(s, "early", "2026-12-01T00:00:00Z", "missing")
+    # missing at send, arrived at check: confirmed, not unconfirmed
+    _deliver(s, "healed", "2026-12-04T00:00:00Z", "missing")
+    s.record_check(pipeline="psws", dataset="healed",
+                   checked_at="2026-12-05T00:00:00Z", check_verdict="arrived")
+    s.close()
+    arr = _arr_pipe(summarize(db), "psws")["arrival"]
+    assert arr["unconfirmed"] == ["early", "late"]
+    assert arr["confirmed_through"] == "healed"
+
+
+def test_arrival_none_for_tar_pipelines(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db, ("wspr", "mag"))
+    s.record_attempt(ts="2026-12-01T00:00:00Z", source_id="a", dest_id="b",
+                     table="t", outcome="acked", records=1, bytes_=1,
+                     error=None, pipeline="wspr", client="wspr",
+                     artifact="x.tar.gz", sha256="ab" * 32)
+    s.record_attempt(ts="2026-12-01T00:00:00Z", source_id="a", dest_id="b",
+                     table="t", outcome="acked", records=1, bytes_=1,
+                     error=None, pipeline="mag", client="mag")
+    s.close()
+    out = summarize(db)
+    assert _arr_pipe(out, "wspr")["arrival"] == {"kind": "none"}
+    assert "arrival" not in _arr_pipe(out, "mag")
+
+
+def test_arrival_listing_wins_over_sha256(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    _deliver(s, "d1", "2026-12-01T00:00:00Z", "arrived")
+    s.record_attempt(ts="2026-12-01T00:00:00Z", source_id="a", dest_id="b",
+                     table="t", outcome="acked", records=1, bytes_=1,
+                     error=None, pipeline="psws", client="psws",
+                     sha256="cd" * 32)
+    s.close()
+    assert _arr_pipe(summarize(db), "psws")["arrival"]["kind"] == "listing"
+
+
+def test_arrival_does_not_invent_pipelines(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db, ("psws",))
+    _deliver(s, "d1", "2026-12-01T00:00:00Z", "arrived", pipeline="ghost")
+    s.record_attempt(ts="2026-12-01T00:00:00Z", source_id="a", dest_id="b",
+                     table="t", outcome="acked", records=1, bytes_=1,
+                     error=None, pipeline="ghost2", client="g",
+                     sha256="ef" * 32)
+    s.close()
+    out = summarize(db)
+    assert [p["name"] for p in out["pipelines"]] == ["psws"]
+    assert "arrival" not in out["pipelines"][0]
+
+
+def test_arrival_absent_on_v3_store(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    s._conn.execute("DROP TABLE deliveries")
+    s._conn.execute("ALTER TABLE attempts DROP COLUMN sha256")
+    s._conn.commit()
+    s.close()
+    out = summarize(db)
+    assert out["readable"] is True
+    assert out["pipelines"]
+    assert all("arrival" not in p for p in out["pipelines"])
