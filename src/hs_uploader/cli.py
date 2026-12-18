@@ -60,11 +60,14 @@ def _euid() -> int:
 
 
 _RECONCILE_DOC = """\
-Re-list the PSWS sends of the last --days days and record, per dataset,
-whether every sent file still stands on the server at its sent size.
+Re-check the sends of the last --days days and record, per dataset,
+whether they still stand on the server.  A PSWS pipeline is re-listed and
+each sent file is compared at its sent size.  A wsprdaemon pipeline is
+checked against the gateway's receipts (arrived, corrupt, missing, or
+unknown when the gateway publishes no receipt for that day).
 It reports only: it sends nothing, creates no trigger and changes no
-send's outcome.  The daemon runs the same check once a day per PSWS
-pipeline.
+send's outcome.  The daemon runs the same check once a day per PSWS or
+wsprdaemon pipeline.
 
 Run it as the service user, not root:
   sudo -u hsupload hs-uploader reconcile
@@ -77,8 +80,10 @@ check them.
 
 Exit status:
   0  every dataset reads arrived, or there was nothing to check
-  1  a dataset reads missing or short
+  1  a dataset reads missing, short or corrupt
   2  the manifest could not be read, or a listing failed (reconcile error)
+
+An unknown verdict (no receipt published) does not change the exit status.
 """
 
 
@@ -229,9 +234,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sp_rec = sub.add_parser(
         "reconcile",
-        help="Re-list recent PSWS sends and record whether each dataset "
-             "is still on the server.  Reports only; exit 1 if any reads "
-             "missing or short.",
+        help="Re-check recent PSWS and wsprdaemon sends and record "
+             "whether each dataset is on the server.  Reports only; exit 1 "
+             "if any reads missing, short or corrupt.",
         description=_RECONCILE_DOC,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -668,8 +673,9 @@ def _cmd_status(args, store: SqliteWatermarkStore) -> int:
 
 
 def _cmd_reconcile(args, store: SqliteWatermarkStore) -> int:
-    """Re-list recent PSWS sends; exit 0 all arrived, 1 any missing or
-    short, 2 unreadable manifest or failed listing.
+    """Re-check recent PSWS and wsprdaemon sends; exit 0 all arrived (or
+    unknown), 1 any missing, short or corrupt, 2 unreadable manifest or
+    failed listing or receipts fetch.
 
     Run it as the service user (hsupload), not root: root's ssh config may
     lack a station's ProxyCommand, and a root run can leave root-owned WAL
@@ -679,6 +685,7 @@ def _cmd_reconcile(args, store: SqliteWatermarkStore) -> int:
     from .daemon import build_layout
     from .pipelines_d import load_layout
     from .transports.psws_magnetometer import PswsDatasetSftp
+    from .transports.wsprdaemon import WsprdaemonTarFtp, WsprdaemonTarSftp
 
     try:
         pipes, _refused = build_layout(load_layout(args.manifest),
@@ -687,14 +694,15 @@ def _cmd_reconcile(args, store: SqliteWatermarkStore) -> int:
         print(f"hs-uploader: cannot read {args.manifest}: {exc}",
               file=sys.stderr)
         return 2
-    # A discard-wrapped PSWS pipeline is skipped on purpose: nothing was shipped.
-    psws = [p for p in pipes if isinstance(p.transport, PswsDatasetSftp)
+    # A discard-wrapped pipeline is skipped on purpose: nothing was shipped.
+    kinds = (PswsDatasetSftp, WsprdaemonTarSftp, WsprdaemonTarFtp)
+    todo = [p for p in pipes if isinstance(p.transport, kinds)
             and args.pipeline in (None, p.name)]
-    if not psws:
-        print("hs-uploader reconcile: no PSWS pipeline to check")
+    if not todo:
+        print("hs-uploader reconcile: no pipeline to check")
         return 0
     bad = failed = False
-    for p in psws:
+    for p in todo:
         try:
             got = p.transport.reconcile(p.identity, days=args.days)
         except Exception as exc:  # noqa: BLE001 -- never a traceback
@@ -706,9 +714,20 @@ def _cmd_reconcile(args, store: SqliteWatermarkStore) -> int:
             print(f"{p.name} listing failed: {diag.splitlines()[0]}")
             failed = True
             continue
+        unknown = 0
         for dataset, result in got:
-            print(f"{p.name} {dataset} {result.verdict} {result.reason()}")
-            bad = bad or result.verdict != "arrived"
+            verdict = getattr(result, "verdict", result)
+            reason = result.reason() if hasattr(result, "reason") else ""
+            print(f"{p.name} {dataset} {verdict} {reason}".rstrip())
+            if verdict == "unknown":
+                unknown += 1
+            elif verdict != "arrived":
+                bad = True
+        if unknown:
+            print(f"{p.name}: {unknown} unknown")
+            if unknown == len(got):
+                print(f"{p.name}: gateway publishes no receipts for "
+                      f"{unknown} day(s)")
     return 2 if failed else (1 if bad else 0)
 
 

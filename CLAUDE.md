@@ -60,7 +60,19 @@ hs-uploader capabilities --features # feature words: gate, pipelines.d, send-log
 hs-uploader sink status [--json] [--marker P]  # switches, effective states, and what the gate holds ("enforced" once the marker stands)
 hs-uploader sink set <site|client> <off|fill|upload> --reason R --by B   # through write_switch (root on the real sinks/)
 hs-uploader sink mark-carried [--note N]   # writes the carry-over marker atomically
+sudo -u hsupload hs-uploader reconcile [--days N] [--pipeline P]   # re-check recent sends; reports only
 ```
+
+`reconcile` checks PSWS and wsprdaemon pipelines.  A PSWS pipeline is
+re-listed on the server.  A wsprdaemon pipeline is checked against the
+gateway's receipts, one verdict per day: `arrived`, `corrupt`, `missing`
+or `unknown`.  `unknown` means the gateway publishes no receipt for that
+day.  It never fails the run.  Exit 1 means a dataset reads missing,
+short or corrupt.  Exit 2 means a failed listing or receipts fetch.
+The daemon runs the same check once a day per pipeline.  It tests each
+pipeline's own transport, so an FTP fallback inside an SFTP transport is
+checked by its parent.  `backlog.summarize` reports `arrival` with
+`kind = "listing"` for both families.
 
 Clients store rows through `hs_uploader.sink.Writer` and build
 in-process senders from `hs_uploader`'s sources and transports.  The CLI

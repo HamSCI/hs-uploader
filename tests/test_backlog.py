@@ -612,6 +612,44 @@ def test_arrival_unconfirmed_only_inside_the_reconcile_window(tmp_path):
     assert arr["unconfirmed"] == ["new"]
 
 
+def test_summarize_sent_then_missing_is_unconfirmed(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    for v in ("missing", "corrupt"):
+        _deliver(s, "d-" + v, "2026-12-03T00:00:00Z", "sent")
+        s.record_check(pipeline="psws", dataset="d-" + v,
+                       checked_at="2026-12-05T00:00:00Z", check_verdict=v)
+    s.close()
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
+    assert arr["kind"] == "listing"
+    assert arr["unconfirmed"] == ["d-corrupt", "d-missing"]
+    assert arr["confirmed_through"] is None
+
+
+def test_summarize_sent_then_arrived_confirms_through(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    _deliver(s, "2026-12-02", "2026-12-03T00:00:00Z", "sent")
+    s.record_check(pipeline="psws", dataset="2026-12-02",
+                   checked_at="2026-12-05T00:00:00Z", check_verdict="arrived")
+    s.close()
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
+    assert arr == {"kind": "listing", "confirmed_through": "2026-12-02",
+                   "unconfirmed": []}
+
+
+def test_summarize_unchecked_sent_is_not_lost(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    _deliver(s, "d1", "2026-12-03T00:00:00Z", "sent")
+    _deliver(s, "d2", "2026-12-03T00:00:00Z", "sent")
+    s.record_check(pipeline="psws", dataset="d2",
+                   checked_at="2026-12-05T00:00:00Z", check_verdict="unknown")
+    s.close()
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
+    assert arr["unconfirmed"] == []
+
+
 def test_confirmed_through_is_the_greatest_dataset_name(tmp_path):
     db = tmp_path / "wm.db"
     s = _arrival_store(db)

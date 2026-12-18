@@ -900,7 +900,7 @@ def reconcile_tick(pipes: list[Pipeline], last_run: dict,
                    now: Optional[datetime] = None,
                    may_send: Optional[Callable[[Pipeline], bool]] = None,
                    ) -> list[str]:
-    """Run each PSWS pipeline's report-only reconcile when it is due.
+    """Run each PSWS or wsprdaemon pipeline's report-only reconcile when due.
 
     Ruling R13: the after-send re-check is the daemon's tick, not part of
     ``ship()``.  A PSWS pipeline is due when it holds no queued deliverable
@@ -914,11 +914,15 @@ def reconcile_tick(pipes: list[Pipeline], last_run: dict,
     released.
     """
     from .transports.psws_magnetometer import PswsDatasetSftp
+    from .transports.wsprdaemon import WsprdaemonTarFtp, WsprdaemonTarSftp
 
+    # Only p.transport is tested, so an FTP fallback nested inside an SFTP
+    # transport is reconciled by its parent, never on its own.
+    checked = (PswsDatasetSftp, WsprdaemonTarSftp, WsprdaemonTarFtp)
     now = now or datetime.now(timezone.utc)
     ran: list[str] = []
     for p in pipes:
-        if not isinstance(p.transport, PswsDatasetSftp):
+        if not isinstance(p.transport, checked):
             continue
         prev = last_run.get(p.name)
         if prev is not None and now - prev < RECONCILE_EVERY:
@@ -945,7 +949,8 @@ def reconcile_tick(pipes: list[Pipeline], last_run: dict,
                            p.name, p.transport.last_reconcile_error
                            or "no diagnosis")
         else:
-            bad = [d for d, v in got if v.verdict != "arrived"]
+            bad = [d for d, v in got
+                   if getattr(v, "verdict", v) not in ("arrived", "unknown")]
             named = ", ".join(bad[:3]) + (
                 f", +{len(bad) - 3} more" if len(bad) > 3 else "")
             logger.info("daemon: reconcile of %s: %d dataset(s) checked, "

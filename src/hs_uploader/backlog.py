@@ -275,8 +275,9 @@ def summarize(watermark_db_path: Union[str, Path],
     listing: dict = {}
     for row in delivery_rows:
         latest = row["check_verdict"] if row["checked_at"] else row["verdict"]
-        lost = (row["verdict"] == "arrived" and bool(row["checked_at"])
-                and row["check_verdict"] in ("missing", "short")
+        lost = (row["verdict"] in ("arrived", "sent")
+                and bool(row["checked_at"])
+                and row["check_verdict"] in ("missing", "short", "corrupt")
                 and _is_recent(row["sent_at"], window_start))
         listing.setdefault(row["pipeline"], []).append(
             (row["sent_at"], row["dataset"], latest, lost))

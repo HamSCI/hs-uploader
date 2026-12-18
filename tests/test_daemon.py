@@ -294,6 +294,56 @@ def test_reconcile_tick_skips_a_held_pipeline_until_released(tmp_path):
     assert p.transport.reconcile.call_count == 1
 
 
+def _wd_pipe(tmp_path, wm, cls="sftp", name="wd"):
+    from hs_uploader.transports.wsprdaemon import (
+        WsprdaemonTarFtp, WsprdaemonTarSftp)
+    p = _psws_pipe(tmp_path, wm, name)
+    if cls == "sftp":
+        t = WsprdaemonTarSftp(servers=["gw1"], spool_root=tmp_path,
+                              upload_id="X")
+    else:
+        t = WsprdaemonTarFtp(servers=["gw1"], spool_root=tmp_path,
+                             upload_id="X")
+    t.reconcile = MagicMock(return_value=[("2026-12-17", "unknown")])
+    return Pipeline(name=name, source=p.source, transport=t, watermark=wm,
+                    identity=p.identity)
+
+
+def test_tick_runs_wsprdaemon_pipeline_daily(tmp_path):
+    wm = SqliteWatermarkStore(":memory:")
+    a = _wd_pipe(tmp_path, wm, "sftp", "a")
+    b = _wd_pipe(tmp_path, wm, "ftp", "b")
+    last: dict = {}
+    assert daemon.reconcile_tick([a, b], last, now=T0) == ["a", "b"]
+    assert daemon.reconcile_tick([a, b], last,
+                                 now=T0 + timedelta(hours=23)) == []
+    assert daemon.reconcile_tick([a, b], last,
+                                 now=T0 + timedelta(hours=24)) == ["a", "b"]
+    assert a.transport.reconcile.call_count == 2
+
+
+def test_tick_skips_held_wsprdaemon_pipeline(tmp_path):
+    wm = SqliteWatermarkStore(":memory:")
+    p = _wd_pipe(tmp_path, wm)
+    assert daemon.reconcile_tick([p], {}, now=T0,
+                                 may_send=lambda _p: False) == []
+    p.transport.reconcile.assert_not_called()
+
+
+def test_tick_does_not_run_a_nested_ftp_fallback(tmp_path):
+    # Only p.transport is selected, so a fallback inside an SFTP transport
+    # runs through its parent and never on its own.
+    from hs_uploader.transports.wsprdaemon import WsprdaemonTarFtp
+    wm = SqliteWatermarkStore(":memory:")
+    p = _wd_pipe(tmp_path, wm)
+    ftp = WsprdaemonTarFtp(servers=["gw1"], spool_root=tmp_path,
+                           upload_id="X")
+    ftp.reconcile = MagicMock(return_value=[])
+    p.transport.fallback_ftp = ftp
+    assert daemon.reconcile_tick([p], {}, now=T0) == ["wd"]
+    ftp.reconcile.assert_not_called()
+
+
 def test_uploader_may_send_uses_its_gate(tmp_path):
     from hs_uploader.core import Uploader
     wm = SqliteWatermarkStore(":memory:")

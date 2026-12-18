@@ -441,7 +441,7 @@ def test_cli_reconcile_without_psws_pipeline(tmp_path, capsys):
     rc = main(["--state", str(tmp_path / "wm.db"), "reconcile",
                "--manifest", str(man)])
     assert rc == 0
-    assert "no PSWS pipeline" in capsys.readouterr().out
+    assert "no pipeline to check" in capsys.readouterr().out
 
 
 def test_cli_reconcile_listing_failure_exits_2(tmp_path, capsys):
@@ -466,10 +466,67 @@ def test_cli_reconcile_help_documents_exits_and_user(capsys):
     assert exc.value.code == 0
     out = " ".join(capsys.readouterr().out.split())
     assert "Exit status: 0 every dataset reads arrived" in out
-    assert " 1 a dataset reads missing or short" in out
+    assert " 1 a dataset reads missing, short or corrupt" in out
     assert " 2 the manifest could not be read, or a listing failed" in out
     assert "every dataset reads arrived" in out
-    assert "missing or short" in out
+    assert "short or corrupt" in out
     assert "listing failed" in out
     assert "hsupload" in out and "not root" in out
     assert "no deliveries rows" in out
+
+
+# ---- reconcile: wsprdaemon receipts ------------------------------------------
+
+
+def _wd_manifest(tmp_path: Path) -> Path:
+    m = tmp_path / "pipelines.toml"
+    m.write_text(
+        '[identity]\nstation_id = "S000082"\ncall = "AC0G"\n'
+        'grid = "EM38ww"\n\n'
+        '[[pipeline]]\nname = "wd"\n'
+        f'[pipeline.source]\ntype = "filetree"\nroot = "{tmp_path}"\n'
+        'pattern = "*.txt"\ntable = "wspr.spots"\n'
+        '[pipeline.transport]\ntype = "wsprdaemon_tar"\n'
+        'servers = ["gw1"]\nupload_id = "X"\n'
+    )
+    return m
+
+
+def _wd_reconcile(tmp_path, result, capsys):
+    from unittest.mock import patch
+    from hs_uploader.transports.wsprdaemon import WsprdaemonTarSftp
+    man = _wd_manifest(tmp_path)
+    with patch.object(WsprdaemonTarSftp, "reconcile", **result):
+        rc = main(["--state", str(tmp_path / "wm.db"), "reconcile",
+                   "--manifest", str(man)])
+    return rc, capsys.readouterr().out
+
+
+def test_cli_unknown_only_exits_0_and_says_no_receipts(tmp_path, capsys):
+    rc, out = _wd_reconcile(
+        tmp_path, dict(return_value=[("2026-12-16", "unknown"),
+                                     ("2026-12-17", "unknown")]), capsys)
+    assert rc == 0
+    assert "wd 2026-12-16 unknown" in out
+    assert "2 unknown" in out
+    assert "gateway publishes no receipts for 2 day(s)" in out
+
+
+def test_cli_corrupt_exits_1(tmp_path, capsys):
+    rc, out = _wd_reconcile(
+        tmp_path, dict(return_value=[("2026-12-17", "corrupt"),
+                                     ("2026-12-16", "arrived")]), capsys)
+    assert rc == 1
+    assert "wd 2026-12-17 corrupt" in out
+
+
+def test_cli_fetch_failure_exits_2(tmp_path, capsys):
+    from hs_uploader.transports.wsprdaemon import WsprdaemonTarSftp
+
+    def refuse(self, identity, days=7, now=None):
+        self.last_reconcile_error = "receipts fetch refused"
+        return None
+
+    rc, out = _wd_reconcile(tmp_path, dict(new=refuse), capsys)
+    assert rc == 2
+    assert "wd listing failed: receipts fetch refused" in out
