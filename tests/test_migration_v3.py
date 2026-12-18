@@ -59,8 +59,8 @@ def test_v2_store_reaches_3(tmp_path):
 
     rep = schema.migrate(str(db))
 
-    assert rep.applied == [schema.MIGRATIONS[-1].name]
-    assert _user_version(db) == 3
+    assert rep.applied == [m.name for m in schema.MIGRATIONS[2:]]
+    assert _user_version(db) == 4
     assert "pipeline" in _cols(db) and "client" in _cols(db)
     assert _cols(db, "last_send") == ["client", "pipeline", "outcome", "ts",
                                       "records"]
@@ -80,7 +80,7 @@ def test_v0_store_runs_1_2_3_in_order(tmp_path, capsys):
     out = capsys.readouterr().out
     pos = [out.index(f"applied {n}:") for n in (1, 2, 3)]
     assert pos == sorted(pos)
-    assert _user_version(db) == 3
+    assert _user_version(db) == 4
 
 
 def test_migration_3_adds_only_missing_columns(tmp_path):
@@ -113,7 +113,7 @@ def test_fill_runs_at_version_3(tmp_path):
     rep = schema.migrate(str(db))
     for name in ("@psk-recorder,", "@meteor-scatter,"):
         assert any("copied" in ln and name in ln for ln in rep.lines), name
-    assert _user_version(db) == 3
+    assert _user_version(db) == 4
     rep = schema.migrate(str(db), check=True)
     assert not rep.would_write
 
@@ -146,7 +146,7 @@ def test_old_writer_inserts_on_v3_store(tmp_path):
 def test_new_store_stamped_3_with_new_schema(tmp_path):
     db = tmp_path / "w.db"
     SqliteWatermarkStore(db).close()
-    assert _user_version(db) == 3
+    assert _user_version(db) == 4
     assert "pipeline" in _cols(db) and "client" in _cols(db)
     assert _cols(db, "last_send") == ["client", "pipeline", "outcome", "ts",
                                       "records"]

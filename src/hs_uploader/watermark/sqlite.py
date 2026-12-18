@@ -24,6 +24,7 @@ Schema:
 
 from __future__ import annotations
 
+import json
 import os
 import logging
 import sqlite3
@@ -33,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
-from .base import Advance, Deliverable
+from .base import Advance, Deliverable, Delivery
 from .schema import BUSY_TIMEOUT_S
 
 _ATTEMPTS_RING_SIZE = 10_000
@@ -59,7 +60,10 @@ CREATE TABLE IF NOT EXISTS attempts (
     bytes     INTEGER,
     error     TEXT,
     pipeline  TEXT NOT NULL DEFAULT '',
-    client    TEXT NOT NULL DEFAULT ''
+    client    TEXT NOT NULL DEFAULT '',
+    artifact  TEXT NOT NULL DEFAULT '',
+    sha256    TEXT NOT NULL DEFAULT '',
+    server    TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS attempts_ts_idx ON attempts(ts);
 
@@ -113,6 +117,19 @@ CREATE TABLE IF NOT EXISTS last_send (
     ts       TEXT NOT NULL,
     records  INTEGER,
     PRIMARY KEY (client, pipeline)
+);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+    pipeline      TEXT NOT NULL,
+    dataset       TEXT NOT NULL,
+    dest_id       TEXT NOT NULL DEFAULT '',
+    files         TEXT NOT NULL,
+    sent_at       TEXT NOT NULL,
+    verdict       TEXT NOT NULL DEFAULT '',
+    detail        TEXT NOT NULL DEFAULT '',
+    checked_at    TEXT NOT NULL DEFAULT '',
+    check_verdict TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (pipeline, dataset)
 );
 """
 
@@ -168,6 +185,7 @@ class SqliteWatermarkStore:
         # produced (the stored value or the comparator raised).
         self._check_failed_at: dict[tuple[str, str, str], float] = {}
         self._v3 = False
+        self._v4 = False
         self._init_schema()
         self.refresh_schema_version()
         # Make the db + its WAL/SHM sidecars group-writable so OTHER
@@ -204,11 +222,13 @@ class SqliteWatermarkStore:
 
     def refresh_schema_version(self) -> int:
         """Read ``PRAGMA user_version`` and cache whether the store stands at
-        3 or above.  ``record_attempt`` writes the version-3 columns and
-        ``last_send`` only then (spec §4.3).  Opening the store, the daemon's
+        3 or above, and 4 or above.  ``record_attempt`` writes the version-3
+        columns and ``last_send`` only at 3 (spec §4.3); the version-4
+        columns and ``deliveries`` need 4.  Opening the store, the daemon's
         start and each rebuild call it."""
         version = self.schema_version()
         self._v3 = version >= 3
+        self._v4 = version >= 4
         return version
 
     def record_pipeline_states(
@@ -523,9 +543,21 @@ class SqliteWatermarkStore:
         pipeline: str = "",
         client: str = "",
         last_send: bool = True,
+        artifact: str = "",
+        sha256: str = "",
+        server: str = "",
     ) -> None:
         with self._lock, self._conn:
-            if self._v3:
+            if self._v4:
+                self._conn.execute(
+                    "INSERT INTO attempts(ts, source_id, dest_id, table_name, "
+                    "outcome, records, bytes, error, pipeline, client, "
+                    "artifact, sha256, server) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (ts, source_id, dest_id, table, outcome, records, bytes_,
+                     error, pipeline, client, artifact, sha256, server),
+                )
+            elif self._v3:
                 self._conn.execute(
                     "INSERT INTO attempts(ts, source_id, dest_id, table_name, "
                     "outcome, records, bytes, error, pipeline, client) "
@@ -533,22 +565,22 @@ class SqliteWatermarkStore:
                     (ts, source_id, dest_id, table, outcome, records, bytes_,
                      error, pipeline, client),
                 )
-                if last_send and outcome in ("acked", "partial_ack"):
-                    # Same transaction as the attempt row (spec §4.3).
-                    self._conn.execute(
-                        "INSERT INTO last_send(client, pipeline, outcome, ts, "
-                        "records) VALUES(?,?,?,?,?) "
-                        "ON CONFLICT(client, pipeline) DO UPDATE SET "
-                        "outcome=excluded.outcome, ts=excluded.ts, "
-                        "records=excluded.records",
-                        (client, pipeline, outcome, ts, records),
-                    )
             else:
                 self._conn.execute(
                     "INSERT INTO attempts(ts, source_id, dest_id, table_name, "
                     "outcome, records, bytes, error) VALUES(?,?,?,?,?,?,?,?)",
                     (ts, source_id, dest_id, table, outcome, records, bytes_,
                      error),
+                )
+            if self._v3 and last_send and outcome in ("acked", "partial_ack"):
+                # Same transaction as the attempt row (spec §4.3).
+                self._conn.execute(
+                    "INSERT INTO last_send(client, pipeline, outcome, ts, "
+                    "records) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(client, pipeline) DO UPDATE SET "
+                    "outcome=excluded.outcome, ts=excluded.ts, "
+                    "records=excluded.records",
+                    (client, pipeline, outcome, ts, records),
                 )
             # Trim to last N entries to keep the file small.  Cheap because
             # rowid is the autoincrement key.
@@ -558,6 +590,81 @@ class SqliteWatermarkStore:
                 ")",
                 (_ATTEMPTS_RING_SIZE,),
             )
+
+    # -- deliveries (did the files arrive?) --
+
+    @property
+    def supports_deliveries(self) -> bool:
+        """True when the store stands at version 4 or above."""
+        return self._v4
+
+    def record_delivery(
+        self,
+        *,
+        pipeline: str,
+        dataset: str,
+        dest_id: str,
+        files: "list[tuple[str, int]]",
+        sent_at: str,
+        verdict: str,
+        detail: str = "",
+    ) -> None:
+        """Upsert the send record for (pipeline, dataset).  A resend clears
+        the earlier check.  Writes nothing below version 4."""
+        if not self._v4:
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO deliveries(pipeline, dataset, dest_id, files, "
+                "sent_at, verdict, detail) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(pipeline, dataset) DO UPDATE SET "
+                "dest_id=excluded.dest_id, files=excluded.files, "
+                "sent_at=excluded.sent_at, verdict=excluded.verdict, "
+                "detail=excluded.detail, checked_at='', check_verdict=''",
+                (pipeline, dataset, dest_id,
+                 json.dumps([[p, int(n)] for p, n in files]),
+                 sent_at, verdict, detail),
+            )
+
+    def record_check(
+        self,
+        *,
+        pipeline: str,
+        dataset: str,
+        checked_at: str,
+        check_verdict: str,
+        detail: str = "",
+    ) -> None:
+        """Record the later check of one delivery.  A non-empty ``detail``
+        replaces the stored one.  Writes nothing below version 4."""
+        if not self._v4:
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE deliveries SET checked_at=?, check_verdict=?, "
+                "detail=CASE WHEN ?='' THEN detail ELSE ? END "
+                "WHERE pipeline=? AND dataset=?",
+                (checked_at, check_verdict, detail, detail, pipeline, dataset),
+            )
+
+    def deliveries(self, pipeline: str, since: str) -> "list[Delivery]":
+        """Deliveries of ``pipeline`` sent at or after ``since``, oldest
+        first.  Empty below version 4."""
+        if not self._v4:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT pipeline, dataset, dest_id, files, sent_at, verdict, "
+                "detail, checked_at, check_verdict FROM deliveries "
+                "WHERE pipeline=? AND sent_at>=? ORDER BY sent_at, dataset",
+                (pipeline, since),
+            ).fetchall()
+        return [
+            Delivery(r[0], r[1], r[2],
+                     [(p, int(n)) for p, n in json.loads(r[3])],
+                     r[4], r[5], r[6], r[7], r[8])
+            for r in rows
+        ]
 
     def recent_attempts(self, limit: int = 50) -> list[sqlite3.Row]:
         with self._lock:

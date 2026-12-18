@@ -64,6 +64,12 @@ record's position.  The sink trims oldest first, so a surviving row at
 or before the old record means no row after it has gone.  The pass never
 deletes a retry it cannot prove that for, so repeating it cannot skip a
 row.  It leaves dead letters alone.
+
+Version 4 adds three ``attempts`` columns (``artifact``, ``sha256``,
+``server``) so the send log names the tarball it shipped and the server
+that took it.  It also adds the ``deliveries`` table, which holds one row
+per (pipeline, dataset): the files sent, the verdict at send time, and the
+later check that they arrived.  No old row changes.
 """
 
 from __future__ import annotations
@@ -318,6 +324,59 @@ def _preview_split(conn: sqlite3.Connection, ctx: MigrateContext) -> list[str]:
     return _split_pskreporter(conn, ctx, write=False)
 
 
+# ---- version 4: attempts name the artifact; deliveries (handoff checks) ----
+
+# Frozen with migration 4.  The store's own schema creates the same table on
+# a new file.
+_V4_DELIVERIES_DDL = """
+CREATE TABLE IF NOT EXISTS deliveries (
+    pipeline      TEXT NOT NULL,
+    dataset       TEXT NOT NULL,
+    dest_id       TEXT NOT NULL DEFAULT '',
+    files         TEXT NOT NULL,
+    sent_at       TEXT NOT NULL,
+    verdict       TEXT NOT NULL DEFAULT '',
+    detail        TEXT NOT NULL DEFAULT '',
+    checked_at    TEXT NOT NULL DEFAULT '',
+    check_verdict TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (pipeline, dataset)
+)
+"""
+_V4_ATTEMPT_COLUMNS = tuple(
+    (name, f"ALTER TABLE attempts ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+    for name in ("artifact", "sha256", "server")
+)
+
+
+def _add_artifact_and_deliveries(conn: sqlite3.Connection, ctx: MigrateContext,
+                                 *, write: bool = True) -> list[str]:
+    """Add the missing ``attempts`` columns and the ``deliveries`` table.
+    No old row changes.  With ``write=False`` it reports what it would do."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(attempts)")}
+    lines: list[str] = []
+    for name, ddl in _V4_ATTEMPT_COLUMNS:
+        if name in have:
+            continue
+        if write:
+            conn.execute(ddl)
+        lines.append(f"{'added' if write else 'would add'} column "
+                     f"attempts.{name} (TEXT NOT NULL DEFAULT '')")
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'"
+    ).fetchone() is not None
+    if not has_table:
+        if write:
+            conn.execute(_V4_DELIVERIES_DDL)
+        lines.append(f"{'created' if write else 'would create'} table "
+                     "deliveries (pipeline, dataset, files, sent_at, ...)")
+    return lines
+
+
+def _preview_artifact_and_deliveries(conn: sqlite3.Connection,
+                                     ctx: MigrateContext) -> list[str]:
+    return _add_artifact_and_deliveries(conn, ctx, write=False)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "record the schema version; changes no row and no table",
               _record_version_only),
@@ -325,6 +384,8 @@ MIGRATIONS: tuple[Migration, ...] = (
               _split_pskreporter, _preview_split),
     Migration(3, "name the pipeline and client in the send log; add last_send",
               _add_send_log_names, _preview_send_log_names),
+    Migration(4, "send log names the artifact; add deliveries",
+              _add_artifact_and_deliveries, _preview_artifact_and_deliveries),
 )
 
 

@@ -81,15 +81,16 @@ def _v0_store(directory: Path, name: str = "watermarks.db") -> Path:
 
 
 def _strip_to_v2_shape(db: Path) -> None:
-    """Take the version-3 additions off a store the code just created, so a
+    """Take the version-3 and -4 additions off a store the code just created, so a
     fixture holds the tables as v3.76 left them: no ``attempts.pipeline`` or
     ``attempts.client``, no ``last_send``.  Leaves user_version alone."""
     conn = sqlite3.connect(db)
     try:
-        for col in ("pipeline", "client"):
+        for col in ("pipeline", "client", "artifact", "sha256", "server"):
             if col in [r[1] for r in conn.execute("PRAGMA table_info(attempts)")]:
                 conn.execute(f"ALTER TABLE attempts DROP COLUMN {col}")
         conn.execute("DROP TABLE IF EXISTS last_send")
+        conn.execute("DROP TABLE IF EXISTS deliveries")
         conn.commit()
     finally:
         conn.close()
@@ -121,6 +122,7 @@ _V0_STORE_LINES = [
     "  applied 2: split the pskreporter send record by producer",
     "  applied 3: name the pipeline and client in the send log; "
     "add last_send",
+    "  applied 4: send log names the artifact; add deliveries",
     "  copied send record (sqlite:psk.spots, "
     "pskreporter-tcp:report.pskreporter.info:4739, psk.spots) (cursor 1204, "
     "last_ack 2026-10-07T12:00:00+00:00) to (sqlite:psk.spots@psk-recorder, "
@@ -132,6 +134,10 @@ _V0_STORE_LINES = [
     "  added column attempts.pipeline (TEXT NOT NULL DEFAULT '')",
     "  added column attempts.client (TEXT NOT NULL DEFAULT '')",
     "  created table last_send (client, pipeline, outcome, ts, records)",
+    "  added column attempts.artifact (TEXT NOT NULL DEFAULT '')",
+    "  added column attempts.sha256 (TEXT NOT NULL DEFAULT '')",
+    "  added column attempts.server (TEXT NOT NULL DEFAULT '')",
+    "  created table deliveries (pipeline, dataset, files, sent_at, ...)",
 ]
 _RETRY_STAYS = (
     "  retry 1 (psk-pskreporter, cursor_after 1205): stays under "
@@ -148,10 +154,11 @@ def _only_migration_1(monkeypatch) -> None:
 def _assert_kept_and_split(before: dict, after: dict) -> None:
     """Every row survives; migration 2 adds only the two producer copies
     of the pskreporter record and their superseded_keys rows.  Migration 3
-    adds the empty last_send table and two '' columns to attempts."""
-    assert set(after) - {"last_send"} == set(before)
-    assert after["last_send"] == []
-    assert [r[9:] for r in after["attempts"]] == [("", "")] * len(
+    adds the empty last_send table and two '' columns to attempts; migration
+    4 adds the empty deliveries table and three more '' columns."""
+    assert set(after) - {"last_send", "deliveries"} == set(before)
+    assert after["last_send"] == [] and after["deliveries"] == []
+    assert [r[9:] for r in after["attempts"]] == [("",) * 5] * len(
         after["attempts"])
     after = {**after, "attempts": [r[:9] for r in after["attempts"]]}
     for name in before:
@@ -222,7 +229,7 @@ def _crash_copy(directory: Path) -> tuple[Path, dict]:
 def test_versions_run_from_1_to_schema_version_without_gaps():
     assert [m.version for m in schema.MIGRATIONS] == list(
         range(1, schema.SCHEMA_VERSION + 1))
-    assert schema.SCHEMA_VERSION == 3
+    assert schema.SCHEMA_VERSION == 4
 
 
 def test_busy_timeout_constant_is_at_least_30_s():
@@ -243,16 +250,21 @@ def test_fresh_store_file_migrates_to_the_current_version(tmp_path, capsys):
     assert rc == 0
     assert _version(db) == schema.SCHEMA_VERSION
     out = capsys.readouterr().out.splitlines()
-    assert out[0] == "watermarks.db: version 3"
+    assert out[0] == "watermarks.db: version 4"
     assert out[1:] == [
         "  applied 1: record the schema version; changes no row and no table",
         "  applied 2: split the pskreporter send record by producer",
         "  applied 3: name the pipeline and client in the send log; "
         "add last_send",
+        "  applied 4: send log names the artifact; add deliveries",
         "  no pskreporter send record under sqlite:psk.spots; nothing to copy",
         "  added column attempts.pipeline (TEXT NOT NULL DEFAULT '')",
         "  added column attempts.client (TEXT NOT NULL DEFAULT '')",
-        "  created table last_send (client, pipeline, outcome, ts, records)"]
+        "  created table last_send (client, pipeline, outcome, ts, records)",
+        "  added column attempts.artifact (TEXT NOT NULL DEFAULT '')",
+        "  added column attempts.sha256 (TEXT NOT NULL DEFAULT '')",
+        "  added column attempts.server (TEXT NOT NULL DEFAULT '')",
+        "  created table deliveries (pipeline, dataset, files, sent_at, ...)"]
 
 
 def test_migration_1_keeps_every_byte_of_a_v0_store(tmp_path, monkeypatch):
@@ -292,9 +304,9 @@ def test_second_run_changes_nothing(tmp_path, capsys):
     assert db.read_bytes() == bytes_before
     assert db.stat().st_mtime_ns == mtime_before
     assert capsys.readouterr().out.splitlines() == [
-        "watermarks.db: version 3", "  nothing to do"]
+        "watermarks.db: version 4", "  nothing to do"]
     report = schema.migrate(str(db))
-    assert (report.from_version, report.to_version) == (3, 3)
+    assert (report.from_version, report.to_version) == (4, 4)
     assert report.applied == [] and report.pending == []
     assert report.lines == []
 
@@ -316,10 +328,11 @@ def test_check_writes_nothing(tmp_path, capsys):
         "  pending 2: split the pskreporter send record by producer",
         "  pending 3: name the pipeline and client in the send log; "
         "add last_send",
+        "  pending 4: send log names the artifact; add deliveries",
         *[line.replace("  copied", "  would copy")
               .replace("  added", "  would add")
               .replace("  created", "  would create")
-          for line in _V0_STORE_LINES[3:]],
+          for line in _V0_STORE_LINES[4:]],
         _RETRY_STAYS,
     ]
     assert db.read_bytes() == bytes_before
@@ -342,7 +355,7 @@ def test_a_crash_copy_migrates_and_keeps_every_row(tmp_path, capsys):
 
     assert rc == 0
     assert capsys.readouterr().out.splitlines() == [
-        "watermarks.db: version 3", *_V0_STORE_LINES, _RETRY_STAYS]
+        "watermarks.db: version 4", *_V0_STORE_LINES, _RETRY_STAYS]
     assert not Path(f"{db}-journal").exists()
     assert _version(db) == schema.SCHEMA_VERSION
     _assert_kept_and_split(rows_before, _rows(db))
@@ -391,7 +404,7 @@ def test_migrate_waits_for_a_concurrent_writer(tmp_path):
     waited = time.monotonic() - started
 
     assert waited >= 0.9           # it waited for the lock ...
-    assert report.to_version == 3  # ... and then finished, rather than failing
+    assert report.to_version == 4  # ... and then finished, rather than failing
     assert _version(db) == schema.SCHEMA_VERSION
     conn = sqlite3.connect(db)
     try:
@@ -451,12 +464,12 @@ def test_a_failing_migration_rolls_back_every_step(tmp_path, monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(schema, "MIGRATIONS", (
-        *schema.MIGRATIONS, schema.Migration(4, "fails", boom)))
+        *schema.MIGRATIONS, schema.Migration(5, "fails", boom)))
 
     with pytest.raises(RuntimeError, match="boom"):
         schema.migrate(str(db))
 
-    assert _version(db) == 0       # steps 1-3 rolled back with step 4
+    assert _version(db) == 0       # steps 1-4 rolled back with step 5
     assert _rows(db) == rows_before
 
 
@@ -546,10 +559,10 @@ def test_exit_codes_from_a_real_process(tmp_path):
     usage = _cli("migrate", "--bogus")
 
     assert first.returncode == 0, first.stderr
-    assert first.stdout.splitlines()[0] == "watermarks.db: version 3"
+    assert first.stdout.splitlines()[0] == "watermarks.db: version 4"
     assert again.returncode == 0 and "nothing to do" in again.stdout
     assert check.returncode == 0 and check.stdout.splitlines() == [
-        "watermarks.db: version 3", "  nothing to do"]
+        "watermarks.db: version 4", "  nothing to do"]
     assert missing.returncode == 0 and "not found" in missing.stdout
     assert failed.returncode == 1
     assert usage.returncode == 2 and "unrecognized arguments" in usage.stderr
@@ -575,7 +588,7 @@ def test_nothing_to_do_takes_no_write_lock(tmp_path, monkeypatch, capsys):
 
     assert rc == 0
     assert capsys.readouterr().out.splitlines() == [
-        "watermarks.db: version 3", "  nothing to do"]
+        "watermarks.db: version 4", "  nothing to do"]
 
 
 def test_check_on_a_locked_store_fails_and_does_not_blame_a_crash(
@@ -893,3 +906,87 @@ def test_check_with_migration_2_pending_shows_its_own_preview_only(tmp_path):
     rep = schema.migrate(str(db), check=True)
     copies = [ln for ln in rep.lines if "would copy" in ln]
     assert len(copies) == 2        # migration 2's preview; no second fill pass
+
+
+# ---- version 4: attempts name the artifact; deliveries table ---------------
+
+_V4_COLS = ("artifact", "sha256", "server")
+
+
+def _strip_to_v3_shape(db: Path) -> None:
+    """Take the version-4 additions off a store the code just created."""
+    conn = sqlite3.connect(db)
+    try:
+        for col in _V4_COLS:
+            conn.execute(f"ALTER TABLE attempts DROP COLUMN {col}")
+        conn.execute("DROP TABLE IF EXISTS deliveries")
+        conn.commit()
+    finally:
+        conn.close()
+    _set_version(db, 3)
+
+
+def _cols(db: Path) -> list[str]:
+    conn = sqlite3.connect(db)
+    try:
+        return [r[1] for r in conn.execute("PRAGMA table_info(attempts)")]
+    finally:
+        conn.close()
+
+
+def _has_table(db: Path, name: str) -> bool:
+    conn = sqlite3.connect(db)
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (name,)).fetchone() is not None
+    finally:
+        conn.close()
+
+
+def _v3_store(tmp_path: Path) -> Path:
+    db = tmp_path / "watermarks.db"
+    store = SqliteWatermarkStore(db)
+    store.record_attempt(ts="2026-12-01T00:00:00+00:00", source_id="s",
+                         dest_id="d", table="t", outcome="acked", records=2,
+                         bytes_=9, error=None, pipeline="p", client="c")
+    store._conn.close()
+    _strip_to_v3_shape(db)
+    return db
+
+
+def test_migration_4_adds_columns_and_deliveries(tmp_path):
+    db = _v3_store(tmp_path)
+    before = sqlite3.connect(db).execute(
+        "SELECT ts, source_id, outcome, pipeline, client FROM attempts"
+    ).fetchall()
+    schema.migrate(db)
+    assert _version(db) == 4
+    assert set(_V4_COLS) <= set(_cols(db))
+    assert _has_table(db, "deliveries")
+    conn = sqlite3.connect(db)
+    after = conn.execute(
+        "SELECT ts, source_id, outcome, pipeline, client, artifact, sha256, "
+        "server FROM attempts").fetchall()
+    conn.close()
+    assert [r[:5] for r in after] == before
+    assert [r[5:] for r in after] == [("", "", "")]
+
+
+def test_migration_4_preview_writes_nothing(tmp_path):
+    db = _v3_store(tmp_path)
+    raw = db.read_bytes()
+    schema.migrate(db, check=True)
+    assert _version(db) == 3
+    assert not set(_V4_COLS) & set(_cols(db))
+    assert not _has_table(db, "deliveries")
+    assert db.read_bytes() == raw
+
+
+def test_fresh_store_is_born_v4_with_deliveries(tmp_path):
+    db = tmp_path / "fresh.db"
+    store = SqliteWatermarkStore(db)
+    assert store.schema_version() == 4
+    assert store.supports_deliveries
+    assert set(_V4_COLS) <= set(_cols(db))
+    assert _has_table(db, "deliveries")

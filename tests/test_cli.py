@@ -256,11 +256,11 @@ def _run_caps(*extra):
         capture_output=True, text=True, env={"PYTHONPATH": str(src)})
 
 
-def test_capabilities_bare_prints_3():
+def test_capabilities_bare_prints_4():
     # spec test 20: a v3.73-v3.76 sigmond reads this as int(stdout.strip()).
     out = _run_caps()
-    assert out.stdout == "3\n"
-    assert int(out.stdout.strip()) == 3
+    assert out.stdout == "4\n"
+    assert int(out.stdout.strip()) == 4
 
 
 def test_capabilities_features_names_what_this_release_does():

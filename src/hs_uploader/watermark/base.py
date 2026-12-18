@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
-from typing import Callable, Optional, Protocol, runtime_checkable
+from typing import Callable, NamedTuple, Optional, Protocol, runtime_checkable
 
 
 class Advance(enum.Enum):
@@ -38,6 +38,21 @@ class Advance(enum.Enum):
     REFRESHED = "refreshed"
     REFUSED = "refused"
     WRITTEN_UNCHECKED = "written_unchecked"
+
+
+class Delivery(NamedTuple):
+    """One row of ``deliveries``: what a pipeline sent for a dataset, and
+    the later check that it arrived.  ``files`` lists (remote_path, size)."""
+
+    pipeline: str
+    dataset: str
+    dest_id: str
+    files: "list[tuple[str, int]]"
+    sent_at: str
+    verdict: str
+    detail: str
+    checked_at: str
+    check_verdict: str
 
 
 @dataclass(frozen=True)

@@ -194,3 +194,71 @@ def test_store_waits_for_a_busy_database(tmp_path):
     store = SqliteWatermarkStore(tmp_path / "watermarks.db")
     ms = store._conn.execute("PRAGMA busy_timeout").fetchone()[0]
     assert ms >= BUSY_TIMEOUT_S * 1000
+
+
+# ---- schema 4: attempts name the artifact; deliveries ----------------------
+
+
+def _attempt(store, **kw):
+    store.record_attempt(ts="2026-12-01T00:00:00+00:00", source_id="s",
+                         dest_id="d", table="t", outcome="acked", records=1,
+                         bytes_=2, error=None, pipeline="p", client="c", **kw)
+
+
+def _make_v3(store):
+    conn = store._conn
+    for col in ("artifact", "sha256", "server"):
+        conn.execute(f"ALTER TABLE attempts DROP COLUMN {col}")
+    conn.execute("DROP TABLE deliveries")
+    conn.execute("PRAGMA user_version = 3")
+    conn.commit()
+    store.refresh_schema_version()
+
+
+def test_record_delivery_upserts_and_round_trips(tmp_path):
+    store = SqliteWatermarkStore(tmp_path / "wm.db")
+    store.record_delivery(pipeline="p", dataset="2026-12-01", dest_id="psws",
+                          files=[("/a/x.zip", 10)],
+                          sent_at="2026-12-02T00:00:00+00:00", verdict="sent")
+    store.record_delivery(pipeline="p", dataset="2026-12-01", dest_id="psws",
+                          files=[("/a/y.zip", 20), ("/a/z.zip", 30)],
+                          sent_at="2026-12-02T01:00:00+00:00", verdict="sent",
+                          detail="again")
+    rows = store.deliveries("p", "2026-12-01T00:00:00+00:00")
+    assert len(rows) == 1
+    d = rows[0]
+    assert d.files == [("/a/y.zip", 20), ("/a/z.zip", 30)]
+    assert (d.pipeline, d.dataset, d.dest_id, d.detail) == (
+        "p", "2026-12-01", "psws", "again")
+    assert d.checked_at == "" and d.check_verdict == ""
+    store.record_check(pipeline="p", dataset="2026-12-01",
+                       checked_at="2026-12-03T00:00:00+00:00",
+                       check_verdict="present")
+    d = store.deliveries("p", "")[0]
+    assert (d.checked_at, d.check_verdict) == (
+        "2026-12-03T00:00:00+00:00", "present")
+    assert store.deliveries("p", "2026-12-02T02:00:00+00:00") == []
+    assert store.deliveries("other", "") == []
+
+
+def test_record_attempt_writes_sha256_at_v4(tmp_path):
+    store = SqliteWatermarkStore(tmp_path / "wm.db")
+    _attempt(store, artifact="a.tbz", sha256="ab" * 32, server="gw1")
+    row = store.recent_attempts(1)[0]
+    assert (row["artifact"], row["sha256"], row["server"]) == (
+        "a.tbz", "ab" * 32, "gw1")
+
+
+def test_v3_store_skips_new_writes(tmp_path):
+    store = SqliteWatermarkStore(tmp_path / "wm.db")
+    _make_v3(store)
+    assert not store.supports_deliveries
+    store.record_delivery(pipeline="p", dataset="d", dest_id="x",
+                          files=[("/f", 1)], sent_at="t", verdict="sent")
+    store.record_check(pipeline="p", dataset="d", checked_at="t",
+                       check_verdict="present")
+    assert store.deliveries("p", "") == []
+    _attempt(store, sha256="ab" * 32)
+    row = store.recent_attempts(1)[0]
+    assert row["pipeline"] == "p" and row["client"] == "c"
+    assert "sha256" not in row.keys()
