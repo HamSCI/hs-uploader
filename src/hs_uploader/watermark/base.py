@@ -53,6 +53,7 @@ class Delivery(NamedTuple):
     detail: str
     checked_at: str
     check_verdict: str
+    sha256: str = ""
 
 
 @dataclass(frozen=True)

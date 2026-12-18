@@ -377,6 +377,30 @@ def _preview_artifact_and_deliveries(conn: sqlite3.Connection,
     return _add_artifact_and_deliveries(conn, ctx, write=False)
 
 
+def _add_delivery_sha256(conn: sqlite3.Connection, ctx: MigrateContext,
+                         *, write: bool = True) -> list[str]:
+    """Add ``deliveries.sha256``.  No old row changes.  With
+    ``write=False`` it reports what it would do."""
+    if not _has_table(conn, "deliveries"):
+        # A preview over a store below version 4: migration 4 will create
+        # the table without the column, so this step will add it.
+        return ([] if write else ["would add column deliveries.sha256 "
+                                  "(TEXT NOT NULL DEFAULT '')"])
+    have = {r[1] for r in conn.execute("PRAGMA table_info(deliveries)")}
+    if "sha256" in have:
+        return []
+    if write:
+        conn.execute("ALTER TABLE deliveries "
+                     "ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''")
+    return [f"{'added' if write else 'would add'} column "
+            "deliveries.sha256 (TEXT NOT NULL DEFAULT '')"]
+
+
+def _preview_delivery_sha256(conn: sqlite3.Connection,
+                             ctx: MigrateContext) -> list[str]:
+    return _add_delivery_sha256(conn, ctx, write=False)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "record the schema version; changes no row and no table",
               _record_version_only),
@@ -386,6 +410,8 @@ MIGRATIONS: tuple[Migration, ...] = (
               _add_send_log_names, _preview_send_log_names),
     Migration(4, "send log names the artifact; add deliveries",
               _add_artifact_and_deliveries, _preview_artifact_and_deliveries),
+    Migration(5, "deliveries carry the sha256 sent",
+              _add_delivery_sha256, _preview_delivery_sha256),
 )
 
 

@@ -123,6 +123,7 @@ _V0_STORE_LINES = [
     "  applied 3: name the pipeline and client in the send log; "
     "add last_send",
     "  applied 4: send log names the artifact; add deliveries",
+    "  applied 5: deliveries carry the sha256 sent",
     "  copied send record (sqlite:psk.spots, "
     "pskreporter-tcp:report.pskreporter.info:4739, psk.spots) (cursor 1204, "
     "last_ack 2026-10-07T12:00:00+00:00) to (sqlite:psk.spots@psk-recorder, "
@@ -138,6 +139,7 @@ _V0_STORE_LINES = [
     "  added column attempts.sha256 (TEXT NOT NULL DEFAULT '')",
     "  added column attempts.server (TEXT NOT NULL DEFAULT '')",
     "  created table deliveries (pipeline, dataset, files, sent_at, ...)",
+    "  added column deliveries.sha256 (TEXT NOT NULL DEFAULT '')",
 ]
 _RETRY_STAYS = (
     "  retry 1 (psk-pskreporter, cursor_after 1205): stays under "
@@ -229,7 +231,7 @@ def _crash_copy(directory: Path) -> tuple[Path, dict]:
 def test_versions_run_from_1_to_schema_version_without_gaps():
     assert [m.version for m in schema.MIGRATIONS] == list(
         range(1, schema.SCHEMA_VERSION + 1))
-    assert schema.SCHEMA_VERSION == 4
+    assert schema.SCHEMA_VERSION == 5
 
 
 def test_busy_timeout_constant_is_at_least_30_s():
@@ -250,13 +252,14 @@ def test_fresh_store_file_migrates_to_the_current_version(tmp_path, capsys):
     assert rc == 0
     assert _version(db) == schema.SCHEMA_VERSION
     out = capsys.readouterr().out.splitlines()
-    assert out[0] == "watermarks.db: version 4"
+    assert out[0] == "watermarks.db: version 5"
     assert out[1:] == [
         "  applied 1: record the schema version; changes no row and no table",
         "  applied 2: split the pskreporter send record by producer",
         "  applied 3: name the pipeline and client in the send log; "
         "add last_send",
         "  applied 4: send log names the artifact; add deliveries",
+        "  applied 5: deliveries carry the sha256 sent",
         "  no pskreporter send record under sqlite:psk.spots; nothing to copy",
         "  added column attempts.pipeline (TEXT NOT NULL DEFAULT '')",
         "  added column attempts.client (TEXT NOT NULL DEFAULT '')",
@@ -264,7 +267,8 @@ def test_fresh_store_file_migrates_to_the_current_version(tmp_path, capsys):
         "  added column attempts.artifact (TEXT NOT NULL DEFAULT '')",
         "  added column attempts.sha256 (TEXT NOT NULL DEFAULT '')",
         "  added column attempts.server (TEXT NOT NULL DEFAULT '')",
-        "  created table deliveries (pipeline, dataset, files, sent_at, ...)"]
+        "  created table deliveries (pipeline, dataset, files, sent_at, ...)",
+        "  added column deliveries.sha256 (TEXT NOT NULL DEFAULT '')"]
 
 
 def test_migration_1_keeps_every_byte_of_a_v0_store(tmp_path, monkeypatch):
@@ -304,9 +308,9 @@ def test_second_run_changes_nothing(tmp_path, capsys):
     assert db.read_bytes() == bytes_before
     assert db.stat().st_mtime_ns == mtime_before
     assert capsys.readouterr().out.splitlines() == [
-        "watermarks.db: version 4", "  nothing to do"]
+        "watermarks.db: version 5", "  nothing to do"]
     report = schema.migrate(str(db))
-    assert (report.from_version, report.to_version) == (4, 4)
+    assert (report.from_version, report.to_version) == (5, 5)
     assert report.applied == [] and report.pending == []
     assert report.lines == []
 
@@ -329,10 +333,11 @@ def test_check_writes_nothing(tmp_path, capsys):
         "  pending 3: name the pipeline and client in the send log; "
         "add last_send",
         "  pending 4: send log names the artifact; add deliveries",
+        "  pending 5: deliveries carry the sha256 sent",
         *[line.replace("  copied", "  would copy")
               .replace("  added", "  would add")
               .replace("  created", "  would create")
-          for line in _V0_STORE_LINES[4:]],
+          for line in _V0_STORE_LINES[5:]],
         _RETRY_STAYS,
     ]
     assert db.read_bytes() == bytes_before
@@ -355,7 +360,7 @@ def test_a_crash_copy_migrates_and_keeps_every_row(tmp_path, capsys):
 
     assert rc == 0
     assert capsys.readouterr().out.splitlines() == [
-        "watermarks.db: version 4", *_V0_STORE_LINES, _RETRY_STAYS]
+        "watermarks.db: version 5", *_V0_STORE_LINES, _RETRY_STAYS]
     assert not Path(f"{db}-journal").exists()
     assert _version(db) == schema.SCHEMA_VERSION
     _assert_kept_and_split(rows_before, _rows(db))
@@ -404,7 +409,7 @@ def test_migrate_waits_for_a_concurrent_writer(tmp_path):
     waited = time.monotonic() - started
 
     assert waited >= 0.9           # it waited for the lock ...
-    assert report.to_version == 4  # ... and then finished, rather than failing
+    assert report.to_version == 5  # ... and then finished, rather than failing
     assert _version(db) == schema.SCHEMA_VERSION
     conn = sqlite3.connect(db)
     try:
@@ -464,12 +469,12 @@ def test_a_failing_migration_rolls_back_every_step(tmp_path, monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(schema, "MIGRATIONS", (
-        *schema.MIGRATIONS, schema.Migration(5, "fails", boom)))
+        *schema.MIGRATIONS, schema.Migration(6, "fails", boom)))
 
     with pytest.raises(RuntimeError, match="boom"):
         schema.migrate(str(db))
 
-    assert _version(db) == 0       # steps 1-4 rolled back with step 5
+    assert _version(db) == 0       # steps 1-5 rolled back with step 6
     assert _rows(db) == rows_before
 
 
@@ -559,10 +564,10 @@ def test_exit_codes_from_a_real_process(tmp_path):
     usage = _cli("migrate", "--bogus")
 
     assert first.returncode == 0, first.stderr
-    assert first.stdout.splitlines()[0] == "watermarks.db: version 4"
+    assert first.stdout.splitlines()[0] == "watermarks.db: version 5"
     assert again.returncode == 0 and "nothing to do" in again.stdout
     assert check.returncode == 0 and check.stdout.splitlines() == [
-        "watermarks.db: version 4", "  nothing to do"]
+        "watermarks.db: version 5", "  nothing to do"]
     assert missing.returncode == 0 and "not found" in missing.stdout
     assert failed.returncode == 1
     assert usage.returncode == 2 and "unrecognized arguments" in usage.stderr
@@ -588,7 +593,7 @@ def test_nothing_to_do_takes_no_write_lock(tmp_path, monkeypatch, capsys):
 
     assert rc == 0
     assert capsys.readouterr().out.splitlines() == [
-        "watermarks.db: version 4", "  nothing to do"]
+        "watermarks.db: version 5", "  nothing to do"]
 
 
 def test_check_on_a_locked_store_fails_and_does_not_blame_a_crash(
@@ -961,7 +966,7 @@ def test_migration_4_adds_columns_and_deliveries(tmp_path):
         "SELECT ts, source_id, outcome, pipeline, client FROM attempts"
     ).fetchall()
     schema.migrate(db)
-    assert _version(db) == 4
+    assert _version(db) == 5
     assert set(_V4_COLS) <= set(_cols(db))
     assert _has_table(db, "deliveries")
     conn = sqlite3.connect(db)
@@ -986,7 +991,7 @@ def test_migration_4_preview_writes_nothing(tmp_path):
 def test_fresh_store_is_born_v4_with_deliveries(tmp_path):
     db = tmp_path / "fresh.db"
     store = SqliteWatermarkStore(db)
-    assert store.schema_version() == 4
+    assert store.schema_version() == 5
     assert store.supports_deliveries
     assert set(_V4_COLS) <= set(_cols(db))
     assert _has_table(db, "deliveries")
@@ -1001,9 +1006,90 @@ def test_migration_4_adds_only_missing_parts(tmp_path):
     conn.commit()
     conn.close()
     rep = schema.migrate(db)
-    assert _version(db) == 4
+    assert _version(db) == 5
     cols = _cols(db)
     assert all(cols.count(c) == 1 for c in _V4_COLS)
     text = "\n".join(rep.lines)
     assert "attempts.artifact" in text and "attempts.server" in text
-    assert "attempts.sha256" not in text and "deliveries" not in text
+    assert "attempts.sha256" not in text
+    assert "deliveries" not in text.replace("deliveries.sha256", "")
+
+
+# ---- version 5: deliveries carry the sha256 sent ----------------------------
+
+
+def _delivery_cols(db: Path) -> list[str]:
+    conn = sqlite3.connect(db)
+    try:
+        return [r[1] for r in conn.execute("PRAGMA table_info(deliveries)")]
+    finally:
+        conn.close()
+
+
+def _v4_store(tmp_path: Path) -> Path:
+    """A store as version 4 left it: deliveries without ``sha256``."""
+    db = tmp_path / "watermarks.db"
+    store = SqliteWatermarkStore(db)
+    store.record_delivery(pipeline="p", dataset="2026-12-01", dest_id="psws",
+                          files=[("/a/x.zip", 10)],
+                          sent_at="2026-12-02T00:00:00+00:00", verdict="sent")
+    store._conn.execute("ALTER TABLE deliveries DROP COLUMN sha256")
+    store._conn.commit()
+    store._conn.close()
+    _set_version(db, 4)
+    return db
+
+
+def test_schema_version_is_5():
+    assert schema.SCHEMA_VERSION == 5
+
+
+def test_migrate_4_to_5_adds_sha256_keeps_rows(tmp_path):
+    db = _v4_store(tmp_path)
+    assert "sha256" not in _delivery_cols(db)
+    schema.migrate(db)
+    assert _version(db) == 5
+    assert "sha256" in _delivery_cols(db)
+    store = SqliteWatermarkStore(db)
+    rows = store.deliveries("p", "2026-12-01T00:00:00+00:00")
+    assert len(rows) == 1 and rows[0].dataset == "2026-12-01"
+    assert rows[0].sha256 == ""
+    assert store.supports_receipts
+
+
+def test_migration_5_preview_writes_nothing(tmp_path):
+    db = _v4_store(tmp_path)
+    raw = db.read_bytes()
+    schema.migrate(db, check=True)
+    assert _version(db) == 4
+    assert "sha256" not in _delivery_cols(db)
+    assert db.read_bytes() == raw
+
+
+def test_fresh_store_has_sha256_column(tmp_path):
+    db = tmp_path / "fresh.db"
+    store = SqliteWatermarkStore(db)
+    assert store.schema_version() == 5
+    assert store.supports_receipts
+    assert "sha256" in _delivery_cols(db)
+
+
+def test_record_delivery_stores_sha256_at_v5(tmp_path):
+    store = SqliteWatermarkStore(tmp_path / "wm.db")
+    store.record_delivery(pipeline="p", dataset="d", dest_id="x",
+                          files=[("/a", 1)], sent_at="2026-12-02T00:00:00+00:00",
+                          verdict="sent", sha256="ab" * 32)
+    (row,) = store.deliveries("p", "")
+    assert row.sha256 == "ab" * 32
+
+
+def test_record_delivery_at_v4_ignores_sha256(tmp_path):
+    db = _v4_store(tmp_path)
+    store = SqliteWatermarkStore(db)
+    assert store.schema_version() == 4 and not store.supports_receipts
+    store.record_delivery(pipeline="p", dataset="d2", dest_id="x",
+                          files=[("/a", 1)], sent_at="2026-12-03T00:00:00+00:00",
+                          verdict="sent", sha256="cd" * 32)
+    rows = {r.dataset: r for r in store.deliveries("p", "")}
+    assert set(rows) == {"2026-12-01", "d2"}
+    assert rows["d2"].sha256 == ""

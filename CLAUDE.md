@@ -55,7 +55,7 @@ uv build
 hs-uploader --help
 hs-uploader migrate --check    # watermarks.db schema version; writes nothing
 hs-uploader migrate            # run pending migrations (sigmond does this on each manifest write)
-hs-uploader capabilities            # store schema version this code writes (one integer, now 4)
+hs-uploader capabilities            # store schema version this code writes (one integer, now 5)
 hs-uploader capabilities --features # feature words: gate, pipelines.d, send-log-v3, sender-key, sigmondb-station-drift, sigmondb-tar, switch-files
 hs-uploader sink status [--json] [--marker P]  # switches, effective states, and what the gate holds ("enforced" once the marker stands)
 hs-uploader sink set <site|client> <off|fill|upload> --reason R --by B   # through write_switch (root on the real sinks/)
@@ -486,7 +486,11 @@ the ordered `MIGRATIONS`, and `migrate(path, *, check=False, ctx=MigrateContext(
   unless a pending migration 2 will do the copy itself.
 - Version 4 adds `attempts.artifact`, `sha256` and `server` (`TEXT NOT NULL
   DEFAULT ''`) and creates `deliveries`, keyed on `(pipeline, dataset)`.
-  `SCHEMA_VERSION` is 4.  Below version 4, `record_delivery` and `record_check` write nothing.
+  Below version 4, `record_delivery` and `record_check` write nothing.
+- Version 5 adds `deliveries.sha256` (`TEXT NOT NULL DEFAULT ''`), the digest
+  of what the pipeline sent.  No old row changes; old rows read back `''`.
+  `SCHEMA_VERSION` is 5.  `supports_receipts` is true at 5 and above; below
+  it, `record_delivery` writes the row as at version 4 and drops `sha256`.
 - `SqliteWatermarkStore.record_attempt` writes the version-3 columns and
   upserts `last_send` (acked and partial_ack only, one transaction with
   the attempt row) only when the cached version is 3 or above.  The store

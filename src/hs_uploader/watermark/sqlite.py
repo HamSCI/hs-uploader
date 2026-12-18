@@ -129,6 +129,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     detail        TEXT NOT NULL DEFAULT '',
     checked_at    TEXT NOT NULL DEFAULT '',
     check_verdict TEXT NOT NULL DEFAULT '',
+    sha256        TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (pipeline, dataset)
 );
 """
@@ -186,6 +187,7 @@ class SqliteWatermarkStore:
         self._check_failed_at: dict[tuple[str, str, str], float] = {}
         self._v3 = False
         self._v4 = False
+        self._v5 = False
         self._init_schema()
         self.refresh_schema_version()
         # Make the db + its WAL/SHM sidecars group-writable so OTHER
@@ -222,13 +224,14 @@ class SqliteWatermarkStore:
 
     def refresh_schema_version(self) -> int:
         """Read ``PRAGMA user_version`` and cache whether the store stands at
-        3 or above, and 4 or above.  ``record_attempt`` writes the version-3
+        3 or above, 4 or above, and 5 or above.  ``record_attempt`` writes the version-3
         columns and ``last_send`` only at 3 (spec §4.3); the version-4
-        columns and ``deliveries`` need 4.  Opening the store, the daemon's
+        columns and ``deliveries`` need 4, ``deliveries.sha256`` 5.  Opening the store, the daemon's
         start and each rebuild call it."""
         version = self.schema_version()
         self._v3 = version >= 3
         self._v4 = version >= 4
+        self._v5 = version >= 5
         return version
 
     def record_pipeline_states(
@@ -598,6 +601,12 @@ class SqliteWatermarkStore:
         """True when the store stands at version 4 or above."""
         return self._v4
 
+    @property
+    def supports_receipts(self) -> bool:
+        """True when the store stands at version 5 or above
+        (``deliveries.sha256``)."""
+        return self._v5
+
     def record_delivery(
         self,
         *,
@@ -608,12 +617,29 @@ class SqliteWatermarkStore:
         sent_at: str,
         verdict: str,
         detail: str = "",
+        sha256: str = "",
     ) -> None:
         """Upsert the send record for (pipeline, dataset).  A resend clears
-        the earlier check.  Writes nothing below version 4."""
+        the earlier check.  Writes nothing below version 4, and no
+        ``sha256`` below version 5."""
         if not self._v4:
             return
         with self._lock, self._conn:
+            if self._v5:
+                self._conn.execute(
+                    "INSERT INTO deliveries(pipeline, dataset, dest_id, "
+                    "files, sent_at, verdict, detail, sha256) "
+                    "VALUES(?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(pipeline, dataset) DO UPDATE SET "
+                    "dest_id=excluded.dest_id, files=excluded.files, "
+                    "sent_at=excluded.sent_at, verdict=excluded.verdict, "
+                    "detail=excluded.detail, sha256=excluded.sha256, "
+                    "checked_at='', check_verdict=''",
+                    (pipeline, dataset, dest_id,
+                     json.dumps([[p, int(n)] for p, n in files]),
+                     sent_at, verdict, detail, sha256),
+                )
+                return
             self._conn.execute(
                 "INSERT INTO deliveries(pipeline, dataset, dest_id, files, "
                 "sent_at, verdict, detail) VALUES(?,?,?,?,?,?,?) "
@@ -653,16 +679,17 @@ class SqliteWatermarkStore:
         if not self._v4:
             return []
         with self._lock:
+            sha = "sha256" if self._v5 else "''"
             rows = self._conn.execute(
                 "SELECT pipeline, dataset, dest_id, files, sent_at, verdict, "
-                "detail, checked_at, check_verdict FROM deliveries "
+                f"detail, checked_at, check_verdict, {sha} FROM deliveries "
                 "WHERE pipeline=? AND sent_at>=? ORDER BY sent_at, dataset",
                 (pipeline, since),
             ).fetchall()
         return [
             Delivery(r[0], r[1], r[2],
                      [(p, int(n)) for p, n in json.loads(r[3])],
-                     r[4], r[5], r[6], r[7], r[8])
+                     r[4], r[5], r[6], r[7], r[8], r[9])
             for r in rows
         ]
 
