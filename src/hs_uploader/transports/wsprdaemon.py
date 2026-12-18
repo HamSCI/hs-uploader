@@ -30,6 +30,7 @@ the actual cleanup).
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as _dt
 import hashlib
 import io
@@ -303,6 +304,15 @@ def _ensure_identity_key(identity) -> None:
             "station ssh key auto-generation failed (%s) — "
             "continuing without a key", exc,
         )
+
+
+def _sent(outcome: Outcome, data: bytes, name: str, server: str) -> Outcome:
+    """Attach the send log's facts to an accepted upload: the name, the
+    size, the sha256 of exactly the bytes sent, and who accepted them."""
+    return dataclasses.replace(
+        outcome, n_bytes=len(data), artifact=name,
+        sha256=hashlib.sha256(data).hexdigest(), server=server,
+    )
 
 
 def _client_info_bytes(reporter_id: str, ssh_pubkey: str) -> bytes:
@@ -1142,7 +1152,7 @@ class WsprdaemonTarSftp:
         if tar_bytes is None:
             return Outcome.acked()       # nothing to ship in this batch
         tar_name = self._tar_name(identity, batch=batch, tar_bytes=tar_bytes)
-        outcome = self._upload_tar(tar_bytes, tar_name, identity)
+        outcome, server = self._upload_tar(tar_bytes, tar_name, identity)
         if outcome.kind == "retry_later" and self.fallback_ftp is not None:
             logger.warning(
                 "WsprdaemonTarSftp: all SFTP servers failed — "
@@ -1153,8 +1163,7 @@ class WsprdaemonTarSftp:
         # On a successful ship, carry the wire size so the shim can
         # report the per-cycle tar byte count in its journal line.
         if outcome.succeeded and tar_bytes is not None:
-            from dataclasses import replace as _dc_replace
-            return _dc_replace(outcome, n_bytes=len(tar_bytes))
+            return _sent(outcome, tar_bytes, tar_name, server)
         return outcome
 
     def serialize_for_retry(self, batch: RecordBatch, identity) -> bytes:
@@ -1219,7 +1228,10 @@ class WsprdaemonTarSftp:
         # ``ship()``, where the batch is still available to rebuild a
         # proper FTP-shaped tar.
         tar_name = self._tar_name(identity, tar_bytes=payload_blob)
-        return self._upload_tar(payload_blob, tar_name, identity)
+        outcome, server = self._upload_tar(payload_blob, tar_name, identity)
+        if outcome.succeeded:
+            return _sent(outcome, payload_blob, tar_name, server)
+        return outcome
 
     # -- internals --
 
@@ -1258,7 +1270,12 @@ class WsprdaemonTarSftp:
 
     def _upload_tar(
         self, tar_bytes: bytes, tar_name: str, identity
-    ) -> Outcome:
+    ) -> tuple[Outcome, str]:
+        """Upload to the first server that accepts.
+
+        Returns ``(outcome, server)``; ``server`` names the accepting
+        gateway, or "" when none accepted.
+        """
         _ensure_identity_key(identity)
         with tempfile.NamedTemporaryFile(
             "wb", suffix=".tbz", delete=False,
@@ -1269,14 +1286,14 @@ class WsprdaemonTarSftp:
             for server in self.servers:
                 ok, output = self._sftp_put(server, tar_path, tar_name, identity)
                 if ok:
-                    return Outcome.acked()
+                    return Outcome.acked(), server
                 logger.warning(
                     "WsprdaemonTarSftp: %s failed: %s",
                     server, output[-200:].strip(),
                 )
             return Outcome.retry_later(
                 f"all sftp servers failed: {self.servers}"
-            )
+            ), ""
         finally:
             try:
                 tar_path.unlink()
@@ -1590,7 +1607,8 @@ class WsprdaemonTarFtp:
                     ftp.storbinary(
                         f"STOR {self.remote_path}/{tar_name}", bio,
                     )
-                return Outcome.acked()
+                return _sent(Outcome.acked(), tar_bytes, tar_name,
+                             f"ftp:{server}")
             except (ftplib.Error, OSError) as exc:
                 last_err = f"{server}: {exc}"
                 logger.warning("WsprdaemonTarFtp: %s", last_err)

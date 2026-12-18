@@ -300,3 +300,64 @@ def test_retry_policy_min_delay_is_a_floor_under_every_attempt():
     assert rp.delay_for(8) == 256.0    # above the floor, unchanged
     assert rp.delay_for(20) == 300.0   # cap still applies
     assert RetryPolicy().delay_for(0) == 1.0, "no floor unless asked"
+
+
+# ---- the wsprdaemon.org send log: name, size, sha256, gateway -----------
+
+
+def _acked_with(name, sha, server, n_bytes):
+    from dataclasses import replace
+    return replace(Outcome.acked(), artifact=name, sha256=sha, server=server,
+                   n_bytes=n_bytes)
+
+
+def _send_log_pipe(tmp_path, memory_transport, n=2):
+    wm = SqliteWatermarkStore(tmp_path / "wm.db")
+    pipe = Pipeline(
+        name="test", source=MemorySource(records=_records(n)),
+        transport=memory_transport, watermark=wm, identity=_ident(),
+        retry=RetryPolicy(base=1.0, cap_sec=1.0, max_attempts=5),
+    )
+    return wm, pipe
+
+
+def test_core_records_artifact_sha256_server_and_bytes_on_ack(
+        tmp_path, memory_transport):
+    wm, pipe = _send_log_pipe(tmp_path, memory_transport)
+    out = _acked_with("AC0G_260101_0000.tbz", "ab" * 32, "gw2", 1234)
+    memory_transport.next_outcomes = [out]
+    Uploader([pipe]).pump()
+    row = wm.recent_attempts(1)[0]
+    assert row["outcome"] == "acked"
+    assert (row["artifact"], row["sha256"], row["server"]) == (
+        "AC0G_260101_0000.tbz", "ab" * 32, "gw2")
+    assert row["bytes"] == out.n_bytes == 1234
+
+
+def test_core_records_send_log_on_replay_ack(tmp_path, memory_transport):
+    import time
+    wm, pipe = _send_log_pipe(tmp_path, memory_transport)
+    memory_transport.next_outcomes = [Outcome.retry_later("blip")]
+    Uploader([pipe]).pump()
+    memory_transport.next_outcomes = [
+        _acked_with("r.tbz", "cd" * 32, "gw1", 77)]
+    Uploader([pipe], now_fn=lambda: time.time() + 86_400.0).pump()
+    row = wm.recent_attempts(1)[0]
+    assert row["outcome"] == "acked"
+    assert (row["artifact"], row["sha256"], row["server"], row["bytes"]) == (
+        "r.tbz", "cd" * 32, "gw1", 77)
+
+
+def test_same_name_different_content_shows_as_two_hashes(
+        tmp_path, memory_transport):
+    wm, pipe = _send_log_pipe(tmp_path, memory_transport, n=2)
+    up = Uploader([pipe])
+    memory_transport.next_outcomes = [_acked_with("same.tbz", "11" * 32, "gw1", 5)]
+    up.pump()
+    pipe.source._records.extend(_records(4)[2:])
+    memory_transport.next_outcomes = [_acked_with("same.tbz", "22" * 32, "gw1", 6)]
+    up.pump()
+    rows = wm.recent_attempts(10)
+    assert len(rows) == 2
+    assert {r["artifact"] for r in rows} == {"same.tbz"}
+    assert {r["sha256"] for r in rows} == {"11" * 32, "22" * 32}

@@ -1485,7 +1485,7 @@ def test_ship_and_replay_name_by_content_hash():
     batch = RecordBatch(records=_CHIRP_RECS, cursor_after=b"")
     seen = []
     with patch.object(WsprdaemonTarSftp, "_upload_tar",
-                      side_effect=lambda b, n, i: seen.append(n) or Outcome.acked()):
+                      side_effect=lambda b, n, i: seen.append(n) or (Outcome.acked(), "gw1")):
         t.ship(batch, _ID)
         blob = t.serialize_for_retry(batch, _ID)
         t.replay(blob, _ID)
@@ -1693,3 +1693,86 @@ def test_extended_line_full_frequency_survives_the_tar(tmp_path):
         assert len(spots) == 1
         text = tf.extractfile(spots[0]).read().decode()
     assert text.split()[5] == "14.097123456"
+
+
+# ---- the send log: name, sha256 and the accepting gateway ----------------
+
+
+def _fake_run_failing_first(calls):
+    def fake_run(cmd, input, capture_output, timeout):
+        calls.append(cmd[-1])
+        out = MagicMock()
+        out.returncode = 1 if cmd[-1].endswith("@gw1") else 0
+        out.stdout = b""
+        out.stderr = b""
+        return out
+    return fake_run
+
+
+def test_acked_ship_carries_name_sha256_server(tmp_path):
+    import hashlib
+    root, records = _spool_with_files(tmp_path)
+    t = WsprdaemonTarSftp(servers=["gw1", "gw2"], spool_root=root,
+                          upload_id="X")
+    batch = RecordBatch(records=tuple(records), cursor_after=b"")
+    sent = {}
+    real = t._sftp_put
+
+    def spy(server, tar_path, tar_name, identity):
+        if server == "gw2":
+            sent["bytes"] = Path(tar_path).read_bytes()
+            sent["name"] = tar_name
+        return real(server, tar_path, tar_name, identity)
+
+    with patch("subprocess.run", side_effect=_fake_run_failing_first([])), \
+            patch.object(t, "_sftp_put", side_effect=spy):
+        out = t.ship(batch, _ident())
+    assert out.kind == "acked"
+    assert out.server == "gw2"
+    assert out.artifact == sent["name"]
+    assert out.sha256 == hashlib.sha256(sent["bytes"]).hexdigest()
+    assert out.n_bytes == len(sent["bytes"])
+
+
+def test_replay_carries_name_sha256_server():
+    import hashlib
+    t = WsprdaemonTarSftp(servers=["gw1", "gw2"], upload_id="X")
+    blob = b"some tar bytes"
+    with patch("subprocess.run", side_effect=_fake_run_failing_first([])):
+        out = t.replay(blob, _ident())
+    assert out.kind == "acked"
+    assert out.server == "gw2"
+    assert out.artifact.startswith("X_") and out.artifact.endswith(".tbz")
+    assert out.sha256 == hashlib.sha256(blob).hexdigest()
+    assert out.n_bytes == len(blob)
+
+
+def test_failed_upload_carries_no_server():
+    t = WsprdaemonTarSftp(servers=["gw1"], upload_id="X")
+    out, server = t._upload_tar(b"x", "n.tbz", _ident())
+    assert server == "" and out.kind == "retry_later"
+
+
+def test_ftp_fallback_ack_reads_ftp_host(tmp_path):
+    import hashlib
+    root, records = _spool_with_files(tmp_path)
+    ftp = WsprdaemonTarFtp(servers=["ftp.example"], spool_root=root,
+                           ftp_password="s", upload_id="X")
+    t = WsprdaemonTarSftp(servers=["gw1"], spool_root=root, upload_id="X",
+                          fallback_ftp=ftp)
+    batch = RecordBatch(records=tuple(records), cursor_after=b"")
+    fake = MagicMock()
+    fake.__enter__ = MagicMock(return_value=fake)
+    fake.__exit__ = MagicMock(return_value=None)
+    got = {}
+    fake.storbinary.side_effect = lambda cmd, fh: got.update(
+        cmd=cmd, data=fh.read())
+    down = MagicMock(returncode=1, stdout=b"refused", stderr=b"")
+    with patch("subprocess.run", return_value=down), \
+            patch("ftplib.FTP", lambda timeout=None: fake):
+        out = t.ship(batch, _ident())
+    assert out.kind == "acked"
+    assert out.server == "ftp:ftp.example"
+    assert out.sha256 == hashlib.sha256(got["data"]).hexdigest()
+    assert got["cmd"].endswith("/" + out.artifact)
+    assert out.n_bytes == len(got["data"])

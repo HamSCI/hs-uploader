@@ -110,6 +110,11 @@ class Outcome:
     accepted_cursor: Optional[bytes] = None
     rejected: Sequence[Record] = ()
     n_bytes: int = 0  # transport payload size in bytes (e.g. tar bytes); 0 when N/A
+    # The send log: what was sent and who took it.  Empty when the transport
+    # does not say.  sha256 is the full hex digest of exactly the bytes sent.
+    artifact: str = ""
+    sha256: str = ""
+    server: str = ""
 
     @classmethod
     def acked(cls) -> "Outcome":
@@ -634,7 +639,9 @@ class Uploader:
                 last_send=getattr(pipe.transport, "ships", True),
                 ts=ts, source_id=pipe.source_id(), dest_id=pipe.dest_id(),
                 table=table, outcome="acked",
-                records=len(batch), bytes_=None, error=None,
+                records=len(batch), bytes_=outcome.n_bytes or None,
+                error=None, artifact=outcome.artifact,
+                sha256=outcome.sha256, server=outcome.server,
             )
             return
         if outcome.kind == "partial_ack":
@@ -651,7 +658,9 @@ class Uploader:
                 ts=ts, source_id=pipe.source_id(), dest_id=pipe.dest_id(),
                 table=table, outcome="partial_ack",
                 records=len(batch) - len(outcome.rejected),
-                bytes_=None, error=outcome.reason or None,
+                bytes_=outcome.n_bytes or None, error=outcome.reason or None,
+                artifact=outcome.artifact, sha256=outcome.sha256,
+                server=outcome.server,
             )
             return
         if outcome.kind == "retry_later":
@@ -789,8 +798,11 @@ class Uploader:
                 table=pipe.transport.primary_table(),
                 outcome="acked",
                 records=None,
-                bytes_=len(deliverable.payload_blob),
+                bytes_=outcome.n_bytes or len(deliverable.payload_blob),
                 error=None,
+                artifact=outcome.artifact,
+                sha256=outcome.sha256,
+                server=outcome.server,
             )
             return
         if outcome.kind == "retry_later":
@@ -878,8 +890,11 @@ class Uploader:
             table=pipe.transport.primary_table(),
             outcome="acked",
             records=None,
-            bytes_=len(deliverable.payload_blob),
+            bytes_=outcome.n_bytes or len(deliverable.payload_blob),
             error=None,
+            artifact=outcome.artifact,
+            sha256=outcome.sha256,
+            server=outcome.server,
         )
 
 
