@@ -44,6 +44,10 @@ __all__ = ["summarize", "DEAD_LETTER_RECENT"]
 # younger than this count as RECENT; the consumer decides what history means.
 DEAD_LETTER_RECENT = timedelta(hours=24)
 
+# The reconcile re-lists the last 7 days of sends; a dataset lost after
+# handoff counts as unconfirmed only while it lies inside that window.
+ARRIVAL_WINDOW = timedelta(days=7)
+
 
 def _is_recent(ts: str, cutoff: datetime) -> bool:
     """True when ``ts`` falls inside the window -- or cannot be read.  A row
@@ -116,10 +120,16 @@ def summarize(watermark_db_path: Union[str, Path],
       "unconfirmed": [<dataset>, ...]}`` for a pipeline with ``deliveries``
       rows.  The latest verdict of a row is ``check_verdict`` when
       ``checked_at`` is set, else ``verdict``.  ``confirmed_through`` names
-      the dataset with the greatest ``sent_at`` whose latest verdict reads
-      ``arrived`` (None when no row does).  ``unconfirmed`` holds every
-      dataset whose latest verdict reads ``missing`` or ``short``, oldest
-      ``sent_at`` first, without a limit.
+      the greatest dataset NAME whose latest verdict reads ``arrived``
+      (names sort by date, so a late retry of an older day does not move it
+      back; None when no row does).  ``unconfirmed`` holds every dataset
+      lost after handoff (ruling R11): its send-time ``verdict`` read
+      ``arrived``, its latest check (``checked_at`` set) reads ``missing``
+      or ``short``, and its ``sent_at`` lies inside ``ARRIVAL_WINDOW`` (7
+      days, the reconcile's window) before ``now``.  Oldest ``sent_at``
+      first, without a limit.  A send-time ``missing`` or ``short`` never
+      appears: it was never handed off, and retries and dead letters
+      report it.
     * ``{"kind": "none"}`` for a pipeline with no ``deliveries`` rows whose
       ``attempts`` carry a sha256 (tarball sends, no receipt log).
     * no key otherwise, including on a version-3 store (no ``deliveries``
@@ -261,20 +271,23 @@ def summarize(watermark_db_path: Union[str, Path],
     # not started since the upgrade) "orphaned" cannot be told; count none.
     orphaned = sum(n for name, n in dead_letter_counts.items()
                    if name not in known) if known else 0
+    window_start = (now or datetime.now(timezone.utc)) - ARRIVAL_WINDOW
     listing: dict = {}
     for row in delivery_rows:
         latest = row["check_verdict"] if row["checked_at"] else row["verdict"]
+        lost = (row["verdict"] == "arrived" and bool(row["checked_at"])
+                and row["check_verdict"] in ("missing", "short")
+                and _is_recent(row["sent_at"], window_start))
         listing.setdefault(row["pipeline"], []).append(
-            (row["sent_at"], row["dataset"], latest))
+            (row["sent_at"], row["dataset"], latest, lost))
 
     def arrival(name: str) -> Optional[dict]:
         rows = sorted(listing.get(name, ()))
         if rows:
-            arrived = [d for _, d, v in rows if v == "arrived"]
+            arrived = [d for _, d, v, _lost in rows if v == "arrived"]
             return {"kind": "listing",
-                    "confirmed_through": arrived[-1] if arrived else None,
-                    "unconfirmed": [d for _, d, v in rows
-                                    if v in ("missing", "short")]}
+                    "confirmed_through": max(arrived) if arrived else None,
+                    "unconfirmed": [d for _, d, _v, lost in rows if lost]}
         if name in sha_pipelines:
             return {"kind": "none"}
         return None

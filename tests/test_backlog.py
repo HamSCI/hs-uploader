@@ -539,6 +539,9 @@ def _arr_pipe(out, name):
     return next(p for p in out["pipelines"] if p["name"] == name)
 
 
+NOW = datetime(2026, 12, 8, tzinfo=timezone.utc)
+
+
 def test_arrival_listing_confirmed_through(tmp_path):
     db = tmp_path / "wm.db"
     s = _arrival_store(db)
@@ -549,9 +552,10 @@ def test_arrival_listing_confirmed_through(tmp_path):
     s.record_check(pipeline="psws", dataset="d3",
                    checked_at="2026-12-04T00:00:00Z", check_verdict="missing")
     s.close()
-    arr = _arr_pipe(summarize(db), "psws")["arrival"]
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
     assert arr["kind"] == "listing"
     assert arr["confirmed_through"] == "d2"
+    assert arr["unconfirmed"] == ["d3"]
 
 
 def test_arrival_confirmed_through_is_none_without_arrivals(tmp_path):
@@ -559,25 +563,64 @@ def test_arrival_confirmed_through_is_none_without_arrivals(tmp_path):
     s = _arrival_store(db)
     _deliver(s, "d1", "2026-12-01T00:00:00Z", "missing")
     s.close()
-    arr = _arr_pipe(summarize(db), "psws")["arrival"]
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
+    # A send-time missing was never handed off: retries and dead letters
+    # report it, not "unconfirmed".
     assert arr == {"kind": "listing", "confirmed_through": None,
-                   "unconfirmed": ["d1"]}
+                   "unconfirmed": []}
 
 
-def test_arrival_lists_unconfirmed(tmp_path):
+def test_arrival_unconfirmed_means_lost_after_handoff(tmp_path):
     db = tmp_path / "wm.db"
     s = _arrival_store(db)
-    _deliver(s, "late", "2026-12-03T00:00:00Z", "short")
+    # handed off (arrived at send), lost later: unconfirmed
+    _deliver(s, "late", "2026-12-03T00:00:00Z", "arrived")
+    s.record_check(pipeline="psws", dataset="late",
+                   checked_at="2026-12-05T00:00:00Z", check_verdict="short")
+    _deliver(s, "early", "2026-12-02T00:00:00Z", "arrived")
+    s.record_check(pipeline="psws", dataset="early",
+                   checked_at="2026-12-05T00:00:00Z", check_verdict="missing")
+    # never handed off: missing or short at send, whatever a check said
+    _deliver(s, "never", "2026-12-04T00:00:00Z", "short")
+    _deliver(s, "never2", "2026-12-04T00:00:00Z", "missing")
+    s.record_check(pipeline="psws", dataset="never2",
+                   checked_at="2026-12-05T00:00:00Z", check_verdict="missing")
+    # arrived and never checked: not unconfirmed
     _deliver(s, "ok", "2026-12-02T00:00:00Z", "arrived")
-    _deliver(s, "early", "2026-12-01T00:00:00Z", "missing")
     # missing at send, arrived at check: confirmed, not unconfirmed
     _deliver(s, "healed", "2026-12-04T00:00:00Z", "missing")
     s.record_check(pipeline="psws", dataset="healed",
                    checked_at="2026-12-05T00:00:00Z", check_verdict="arrived")
     s.close()
-    arr = _arr_pipe(summarize(db), "psws")["arrival"]
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
     assert arr["unconfirmed"] == ["early", "late"]
-    assert arr["confirmed_through"] == "healed"
+    assert arr["confirmed_through"] == "ok"  # greatest NAME among arrived
+
+
+def test_arrival_unconfirmed_only_inside_the_reconcile_window(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    for name, sent in (("old", "2026-11-30T00:00:00Z"),
+                       ("new", "2026-12-02T00:00:00Z")):
+        _deliver(s, name, sent, "arrived")
+        s.record_check(pipeline="psws", dataset=name,
+                       checked_at="2026-12-05T00:00:00Z",
+                       check_verdict="missing")
+    s.close()
+    # now = 12-08: the window opens 12-01; "old" fell out of it
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
+    assert arr["unconfirmed"] == ["new"]
+
+
+def test_confirmed_through_is_the_greatest_dataset_name(tmp_path):
+    db = tmp_path / "wm.db"
+    s = _arrival_store(db)
+    _deliver(s, "OBS2026-12-05T00-00", "2026-12-06T00:10:00Z", "arrived")
+    # a late retry of an older day lands after the newer one
+    _deliver(s, "OBS2026-12-01T00-00", "2026-12-07T09:00:00Z", "arrived")
+    s.close()
+    arr = _arr_pipe(summarize(db, now=NOW), "psws")["arrival"]
+    assert arr["confirmed_through"] == "OBS2026-12-05T00-00"
 
 
 def test_arrival_none_for_tar_pipelines(tmp_path):
