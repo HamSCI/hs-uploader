@@ -113,6 +113,9 @@ SSH_CONTROL_PERSIST = "10m"
 # timeout.  Keepalives bound that to ~90 s.
 SSH_SERVER_ALIVE_INTERVAL = "30"
 SSH_SERVER_ALIVE_COUNT_MAX = "3"
+# The receipt fetch is a short read on the daemon's main loop: a dead link
+# must show within ~45 s (the same values the PSWS listing session uses).
+RECEIPT_SERVER_ALIVE = ("15", "3")
 # A unix socket path is capped near 108 bytes (sizeof sun_path), and ssh
 # refuses a longer one -- so the directory is short on purpose and the whole
 # path is measured before use rather than assumed to fit.
@@ -321,19 +324,6 @@ def _utcnow() -> _dt.datetime:
     return _dt.datetime.now(_dt.timezone.utc)
 
 
-class _NoIdentity:
-    """Stands in for a StationIdentity when a fetch is given none: the
-    login comes from ``sftp_user``/``upload_id``, and no key is passed."""
-
-    ssh_key_file = None
-
-    def __init__(self, user: str):
-        self.call = user
-
-    def public_key(self) -> str:  # pragma: no cover - never shipped
-        return ""
-
-
 class _ReceiptsMixin:
     """Send records and gateway-receipt reconcile, shared by both legs.
 
@@ -369,7 +359,7 @@ class _ReceiptsMixin:
                            exc_info=True)
 
     def _fetch_for(self, dest_id: str, days: list[str], identity):
-        return self.fetch_receipts(dest_id, days)
+        return self.fetch_receipts(dest_id, days, identity)
 
     def reconcile(
         self, identity, *, days: int = 7,
@@ -1341,16 +1331,16 @@ class WsprdaemonTarSftp(_ReceiptsMixin):
             if self.fallback_ftp is None:
                 self._fetch_failed(f"{dest_id}: no FTP fallback configured")
                 return None
-            got = self.fallback_ftp.fetch_receipts(dest_id, days)
+            got = self.fallback_ftp.fetch_receipts(dest_id, days, identity)
             if got is None:
                 self._fetch_failed(
                     self.fallback_ftp.last_reconcile_error
                     or f"{dest_id}: receipt fetch failed")
             return got
-        return self.fetch_receipts(dest_id, days, identity=identity)
+        return self.fetch_receipts(dest_id, days, identity)
 
     def fetch_receipts(self, server: str, days: list[str],
-                       identity=None) -> Optional[dict[str, str]]:
+                       identity) -> Optional[dict[str, str]]:
         """Read ``<receipts>/<day>.tsv`` for each day in one sftp session.
 
         Same login, key and ssh options as the put.  A day the gateway
@@ -1361,11 +1351,9 @@ class WsprdaemonTarSftp(_ReceiptsMixin):
         with tempfile.TemporaryDirectory(prefix="wd-receipts-") as tmp:
             lines = [f"-get {rdir}/{d}.tsv {tmp}/{d}.tsv" for d in days]
             batch = ("\n".join(lines + ["quit"]) + "\n").encode()
-            if identity is None:
-                identity = _NoIdentity(self.sftp_user_override
-                                       or self.upload_id or "")
             rc, out = self._run_sftp(server, batch, identity,
-                                     timeout=self.reconcile_timeout_sec)
+                                     timeout=self.reconcile_timeout_sec,
+                                     server_alive=RECEIPT_SERVER_ALIVE)
             if rc != 0:
                 why = f"{server}: sftp rc={rc}: {out.strip()[-200:]}"
                 self._fetch_failed(why)
@@ -1487,7 +1475,11 @@ class WsprdaemonTarSftp(_ReceiptsMixin):
         extra_opts: Optional[list[str]] = None,
         multiplex: bool = True,
         timeout: Optional[float] = None,
+        server_alive: Optional[tuple[str, str]] = None,
     ) -> tuple[int, str]:
+        """``server_alive`` = (interval, count) puts those keepalives on the
+        session, once.  None keeps the put's behaviour: the defaults, and
+        only on a multiplexed session."""
         if timeout is None:
             timeout = self.xfer_timeout_sec
         cmd = [
@@ -1503,15 +1495,22 @@ class WsprdaemonTarSftp(_ReceiptsMixin):
             "-o", f"UserKnownHostsFile={self.known_hosts_file}",
             "-o", "GlobalKnownHostsFile=/dev/null",
             "-o", "StrictHostKeyChecking=accept-new",
-            # A dead link shows within ~90 s instead of hanging to timeout.
-            "-o", f"ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL}",
-            "-o", f"ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}",
         ]
-        if multiplex and self._ssh_control_path:
+        muxed = bool(multiplex and self._ssh_control_path)
+        if muxed:
             cmd += [
                 "-o", "ControlMaster=auto",
                 "-o", f"ControlPath={self._ssh_control_path}",
                 "-o", f"ControlPersist={SSH_CONTROL_PERSIST}",
+            ]
+        # ⚠ ssh takes the FIRST value of an option, so each keepalive
+        # appears exactly once; never append another through extra_opts.
+        if server_alive is not None or muxed:
+            interval, count = server_alive or (
+                SSH_SERVER_ALIVE_INTERVAL, SSH_SERVER_ALIVE_COUNT_MAX)
+            cmd += [
+                "-o", f"ServerAliveInterval={interval}",
+                "-o", f"ServerAliveCountMax={count}",
             ]
         if identity.ssh_key_file:
             cmd += ["-i", identity.ssh_key_file]
@@ -1726,9 +1725,12 @@ class WsprdaemonTarFtp(_ReceiptsMixin):
         self._record_send(outcome)
         return outcome
 
-    def fetch_receipts(self, server: str,
-                       days: list[str]) -> Optional[dict[str, str]]:
+    def fetch_receipts(self, server: str, days: list[str],
+                       identity=None) -> Optional[dict[str, str]]:
         """RETR ``<receipts>/<day>.tsv`` for each day from ``ftp:<host>``.
+
+        Logs in with this transport's own FTP credentials; ``identity`` is
+        accepted only so both legs share one call shape, and is ignored.
 
         A 550 (no such file) leaves the day out; a connection or login
         error returns None.

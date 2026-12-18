@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from hs_uploader import StationIdentity
 from hs_uploader.core import Record, RecordBatch
 from hs_uploader.transports import wsprdaemon as wd
@@ -175,11 +177,12 @@ def test_store_error_never_changes_outcome(tmp_path):
     log.supports_receipts = True
     log.record_delivery.side_effect = RuntimeError("disk full")
     t.delivery_log = log
+    batch = _batch(tmp_path)   # one batch: the tar carries file mtimes
     with patch("subprocess.run", side_effect=_ok):
-        out = t.ship(_batch(tmp_path), _ident())
+        out = t.ship(batch, _ident())
     with patch("subprocess.run", side_effect=_ok):
         plain = WsprdaemonTarSftp(servers=["gw1"], spool_root=tmp_path,
-                                  upload_id="X").ship(_batch(tmp_path), _ident())
+                                  upload_id="X").ship(batch, _ident())
     assert out == plain
     assert log.record_delivery.called
 
@@ -200,15 +203,14 @@ def test_fetch_receipts_sftp_batch_uses_dash_get_and_receipts_dir():
         return _ok()
 
     with patch("subprocess.run", side_effect=fake_run):
-        got = t.fetch_receipts("gw1", ["2026-12-18", "2026-12-19"])
+        got = t.fetch_receipts("gw1", ["2026-12-18", "2026-12-19"], _ident())
     assert "-get receipts/2026-12-18.tsv " in seen["input"]
     assert "-get receipts/2026-12-19.tsv " in seen["input"]
     assert seen["input"].rstrip().endswith("quit")
-    argv = " ".join(seen["cmd"])
-    assert "ServerAliveInterval=" in argv and "ServerAliveCountMax=" in argv
     assert seen["timeout"] == 300
-    assert "/etc/hs-uploader/keys/id_ed25519" not in argv  # identity-free
-    assert seen["cmd"][-1] == "X@gw1"   # no identity: the upload_id login
+    # The put's login and key, never another user's.
+    assert seen["cmd"][-1] == "AC0G_B1@gw1"
+    assert "/etc/hs-uploader/keys/id_ed25519" in seen["cmd"]
     assert got == {"2026-12-18": "from receipts/2026-12-18.tsv\n",
                    "2026-12-19": "from receipts/2026-12-19.tsv\n"}
 
@@ -228,6 +230,70 @@ def test_fetch_receipts_sftp_uses_put_user_and_key():
     assert "/etc/hs-uploader/keys/id_ed25519" in seen["cmd"]
 
 
+def _alive(cmd):
+    return [a for a in cmd if a.startswith("ServerAlive")]
+
+
+@pytest.mark.parametrize("multiplex", ["1", "0"])
+def test_fetch_receipts_sftp_keepalive_is_15_and_3_exactly_once(
+        multiplex, monkeypatch, tmp_path):
+    monkeypatch.setenv("HS_UPLOADER_SSH_MULTIPLEX", multiplex)
+    ctl = {"ssh_control_dir": Path("/tmp/ctl")} if multiplex == "1" else {}
+    t = WsprdaemonTarSftp(servers=["gw1"], upload_id="X", **ctl)
+    assert (t._ssh_control_path is None) == (multiplex == "0")
+    seen = {}
+
+    def fake_run(cmd, input, capture_output, timeout):
+        seen["cmd"] = cmd
+        return _ok()
+
+    with patch("subprocess.run", side_effect=fake_run):
+        t.fetch_receipts("gw1", ["2026-12-18"], _ident())
+    assert _alive(seen["cmd"]) == ["ServerAliveInterval=15",
+                                   "ServerAliveCountMax=3"]
+
+
+@pytest.mark.parametrize("multiplex,want", [
+    ("1", [f"ServerAliveInterval={wd.SSH_SERVER_ALIVE_INTERVAL}",
+           f"ServerAliveCountMax={wd.SSH_SERVER_ALIVE_COUNT_MAX}"]),
+    ("0", []),
+])
+def test_put_keepalive_unchanged(multiplex, want, monkeypatch, tmp_path):
+    monkeypatch.setenv("HS_UPLOADER_SSH_MULTIPLEX", multiplex)
+    ctl = {"ssh_control_dir": Path("/tmp/ctl")} if multiplex == "1" else {}
+    t = WsprdaemonTarSftp(servers=["gw1"], spool_root=tmp_path, upload_id="X",
+                          **ctl)
+    assert (t._ssh_control_path is None) == (multiplex == "0")
+    seen = {}
+
+    def fake_run(cmd, input, capture_output, timeout):
+        seen["cmd"] = cmd
+        return _ok()
+
+    with patch("subprocess.run", side_effect=fake_run):
+        t.ship(_batch(tmp_path), _ident())
+    assert _alive(seen["cmd"]) == want
+    if want:
+        assert "ServerAliveInterval=30" in seen["cmd"]
+
+
+def test_fetch_receipts_sftp_requires_identity():
+    t = WsprdaemonTarSftp(servers=["gw1"], upload_id="X")
+    with patch("subprocess.run", side_effect=AssertionError("no session")):
+        with pytest.raises(TypeError):
+            t.fetch_receipts("gw1", ["2026-12-18"])
+
+
+def test_fetch_receipts_ftp_accepts_and_ignores_identity():
+    ftp = WsprdaemonTarFtp(servers=["ftp.example"], ftp_password="s")
+    fake = _fake_ftp()
+    fake.retrbinary.side_effect = lambda cmd, cb: cb(b"x\n")
+    with patch("ftplib.FTP", lambda timeout=None: fake):
+        got = ftp.fetch_receipts("ftp:ftp.example", ["2026-12-18"], _ident())
+    assert got == {"2026-12-18": "x\n"}
+    assert fake.login.call_args.kwargs["user"] == ftp.ftp_user
+
+
 def test_fetch_receipts_sftp_missing_day_is_absent():
     t = WsprdaemonTarSftp(servers=["gw1"], upload_id="X",
                           remote_path="/uploads/")
@@ -240,7 +306,7 @@ def test_fetch_receipts_sftp_missing_day_is_absent():
         return _ok()
 
     with patch("subprocess.run", side_effect=fake_run):
-        got = t.fetch_receipts("gw1", ["2026-12-18", "2026-12-19"])
+        got = t.fetch_receipts("gw1", ["2026-12-18", "2026-12-19"], _ident())
     assert got == {"2026-12-18": "x\n"}
 
 
@@ -249,7 +315,7 @@ def test_fetch_receipts_sftp_rc_nonzero_is_none():
     bad = MagicMock(returncode=255, stdout=b"",
                     stderr=b"Permission denied (publickey).")
     with patch("subprocess.run", return_value=bad):
-        assert t.fetch_receipts("gw1", ["2026-12-18"]) is None
+        assert t.fetch_receipts("gw1", ["2026-12-18"], _ident()) is None
 
 
 def test_fetch_receipts_sftp_cleans_up_tmpdir():
@@ -265,7 +331,7 @@ def test_fetch_receipts_sftp_cleans_up_tmpdir():
         return _ok()
 
     with patch("subprocess.run", side_effect=fake_run):
-        t.fetch_receipts("gw1", ["2026-12-18"])
+        t.fetch_receipts("gw1", ["2026-12-18"], _ident())
     assert dirs and not dirs[0].exists()
 
 
@@ -361,7 +427,7 @@ def test_reconcile_routes_ftp_dest_to_fallback(tmp_path):
                           sha256="ab" * 32)
     seen = []
 
-    def fb_fetch(server, days):
+    def fb_fetch(server, days, identity=None):
         seen.append(server)
         return {}
 
