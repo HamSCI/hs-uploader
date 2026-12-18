@@ -17,6 +17,8 @@ from hs_uploader.watermark.base import Delivery
 _FMT = "%Y-%m-%dT%H:%M:%SZ"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MISSING_GRACE = timedelta(hours=1)
+# A send at or after 23:55:00Z may have its receipt in the next day's file.
+LATE_SEND_SEC = 23 * 3600 + 55 * 60
 
 
 class Receipt(NamedTuple):
@@ -73,8 +75,13 @@ def judge(d: Delivery, receipts: dict[str, Receipt], days_present: set[str],
             return "arrived", f"gateway saw it {r.seen_utc}"
         if r.verdict == "corrupt":
             return "corrupt", f"gateway saw it {r.seen_utc}, corrupt"
-    day, nxt = receipt_days(d.sent_at)
-    if r is None and day in days_present:
+    try:
+        day, nxt = receipt_days(d.sent_at)
+        sent = datetime.strptime(d.sent_at, _FMT)
+    except ValueError:
+        return "unknown", f"unreadable sent_at {d.sent_at}"
+    late = sent.hour * 3600 + sent.minute * 60 + sent.second >= LATE_SEND_SEC
+    if r is None and day in days_present and (nxt in days_present or not late):
         deadline = _send_day(d.sent_at) + timedelta(days=1) + MISSING_GRACE
         if now >= deadline:
             return "missing", f"no receipt on {day}/{nxt}"
@@ -99,10 +106,18 @@ def reconcile_receipts(
     if not rows:
         return []
     by_dest: dict[str, list[Delivery]] = {}
+    bad: list[tuple[str, str]] = []
     for row in rows:
+        try:
+            receipt_days(row.sent_at)
+        except ValueError:
+            bad.append((row.dataset, "unknown"))
+            continue
         by_dest.setdefault(row.dest_id, []).append(row)
+    if not by_dest:
+        return bad
     checked_at = now.strftime(_FMT)
-    results: list[tuple[str, str]] = []
+    results: list[tuple[str, str]] = list(bad)
     any_ok = False
     for dest, group in by_dest.items():
         wanted = sorted({x for d in group for x in receipt_days(d.sent_at)})

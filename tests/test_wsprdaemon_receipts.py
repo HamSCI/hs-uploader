@@ -122,3 +122,28 @@ def test_reconcile_none_only_when_every_fetch_fails():
     fetch = lambda dest, days: ({"2026-12-18": line()} if dest == "g1" else None)
     assert reconcile_receipts(log, "p", fetch, now=NOW) == [("d1", "arrived")]
     assert reconcile_receipts(log, "p", lambda *a: None, now=NOW) is None
+
+
+def test_bad_sent_at_is_unknown_and_does_not_stop_others():
+    bad = dlv(sent="garbage", ds="bad")
+    log = FakeLog([bad, dlv()])
+    seen = []
+
+    def fetch(dest, days):
+        seen.append(days)
+        return {"2026-12-18": line()}
+
+    out = reconcile_receipts(log, "p", fetch, now=NOW)
+    assert out == [("bad", "unknown"), ("d1", "arrived")]
+    assert [c["dataset"] for c in log.checks] == ["d1"]
+    assert seen == [["2026-12-18", "2026-12-19"]]
+    v, detail = judge(bad, {}, {"2026-12-18"}, NOW)
+    assert v == "unknown" and detail == "unreadable sent_at garbage"
+
+
+def test_late_send_needs_next_day_file_for_missing():
+    late = dlv(sent="2026-12-18T23:58:00Z")
+    assert judge(late, {}, {"2026-12-18"}, NOW)[0] == "unknown"
+    assert judge(late, {}, {"2026-12-18", "2026-12-19"}, NOW)[0] == "missing"
+    early = dlv(sent="2026-12-18T12:00:00Z")
+    assert judge(early, {}, {"2026-12-18"}, NOW)[0] == "missing"
