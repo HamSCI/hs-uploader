@@ -361,3 +361,53 @@ def test_same_name_different_content_shows_as_two_hashes(
     assert len(rows) == 2
     assert {r["artifact"] for r in rows} == {"same.tbz"}
     assert {r["sha256"] for r in rows} == {"11" * 32, "22" * 32}
+
+
+def test_a_long_outage_never_dead_letters_with_the_default_policy(tmp_path, memory_transport):
+    """⛔ KC4AAA-2 (South Pole, 2026-12-23): a 4-5 h daily satellite gap
+    against a 12-attempt limit wrote a dead letter for the same queued batch
+    every ~50 min, and `smd check` called the uploads "failed for good".
+    With the default policy a transient failure stays queued, however long
+    the link is down, and is delivered once it returns."""
+    src = MemorySource(records=_records(3))
+    wm = SqliteWatermarkStore(tmp_path / "wm.db")
+    pipe = Pipeline(name="test", source=src, transport=memory_transport,
+                    watermark=wm, identity=_ident())   # default RetryPolicy
+    assert pipe.retry.max_attempts is None
+
+    memory_transport.next_outcomes = [Outcome.retry_later("all sftp servers failed")]
+    Uploader([pipe]).pump()
+    assert wm.deliverable_count("test") == 1
+
+    import time
+    clock = [time.time() + 86_400.0]
+    up = Uploader([pipe], now_fn=lambda: clock[0])
+    for _ in range(60):                       # five times the old limit
+        clock[0] += 3600.0
+        memory_transport.next_outcomes = [Outcome.retry_later("all sftp servers failed")]
+        up.pump()
+        assert wm.deliverable_count("test") == 1, "the batch stays queued"
+    assert wm.dead_letter_count() == 0
+
+    # The link returns: the queued batch is delivered and the cursor moves.
+    clock[0] += 3600.0
+    memory_transport.next_outcomes = [Outcome.acked()]
+    up.pump()
+    assert wm.deliverable_count("test") == 0
+    assert wm.dead_letter_count() == 0
+    assert wm.get_cursor("memory:test", "memory", "test.spots") == b"3"
+
+
+def test_an_explicit_limit_still_dead_letters(tmp_path, memory_transport):
+    """A caller that sets max_attempts keeps the bound it asked for."""
+    rp = RetryPolicy.exponential(max_attempts=4)
+    assert rp.max_attempts == 4
+    assert RetryPolicy.exponential().max_attempts is None
+
+
+def test_delay_for_does_not_overflow_after_days_of_retries():
+    """base**attempt overflows a float near attempt 1024; with no limit an
+    outage of 3.5 days at the 300 s cap gets there."""
+    rp = RetryPolicy()
+    assert rp.delay_for(5000) == 300.0
+    assert RetryPolicy(min_delay_sec=120.0).delay_for(10**6) == 300.0

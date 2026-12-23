@@ -163,12 +163,22 @@ class BatchPolicy:
 
 @dataclass(frozen=True)
 class RetryPolicy:
-    """Exponential backoff with a cap, plus an attempt limit.
+    """Exponential backoff with a cap, and by default no attempt limit.
 
     Used by the ``Uploader`` when a Transport returns ``RETRY_LATER`` —
     the deliverable is enqueued and re-tried at ``base ** attempts``
-    seconds (capped at ``cap_sec``) until ``max_attempts`` is reached,
-    after which the deliverable goes to dead-letter.
+    seconds (capped at ``cap_sec``) until the destination takes it.
+
+    ``max_attempts`` is ``None`` by default: a transient failure is never
+    final.  ⛔ KC4AAA-2 (South Pole, 2026-12-23): the satellite link is down
+    for four to five hours every day, and a limit of 12 attempts (about 50
+    minutes at the 300 s cap) wrote a dead letter for the same queued
+    batch every 50 minutes through the gap, which ``smd check`` reported
+    as "failed for good".  No spot was lost (the cursor only moves on an
+    ack, so each dead letter's rows were read again and sent once the
+    link returned), but the store and the operator were told otherwise.
+    A caller may still set ``max_attempts`` to bound retries; only a
+    ``permanent`` outcome dead-letters otherwise.
 
     ``min_delay_sec`` is a floor under every retry delay.  A transport whose
     far end keeps working after the client gives up (wsprnet.org records a
@@ -178,12 +188,13 @@ class RetryPolicy:
 
     base: float = 2.0
     cap_sec: float = 300.0
-    max_attempts: int = 12
+    max_attempts: Optional[int] = None
     min_delay_sec: float = 0.0
 
     @classmethod
     def exponential(
-        cls, base: float = 2.0, cap_sec: float = 300.0, max_attempts: int = 12,
+        cls, base: float = 2.0, cap_sec: float = 300.0,
+        max_attempts: Optional[int] = None,
         min_delay_sec: float = 0.0,
     ) -> "RetryPolicy":
         return cls(base=base, cap_sec=cap_sec, max_attempts=max_attempts,
@@ -193,7 +204,14 @@ class RetryPolicy:
         """Seconds to wait before attempt N (0-indexed)."""
         if attempt < 0:
             return 0.0
-        return max(self.min_delay_sec, min(self.base**attempt, self.cap_sec))
+        # With no attempt limit the count grows for as long as a link is
+        # down; base**attempt overflows a float near attempt 1024 (3.5 days
+        # at the 300 s cap) and would raise out of the pump.
+        try:
+            raw = self.base**attempt
+        except OverflowError:
+            raw = self.cap_sec
+        return max(self.min_delay_sec, min(raw, self.cap_sec))
 
 
 # ------------------------------------------------------------------- Pipeline
@@ -811,7 +829,10 @@ class Uploader:
             return
         if outcome.kind == "retry_later":
             attempts = deliverable.attempts + 1
-            if attempts >= pipe.retry.max_attempts:
+            # A transient failure stays queued until it is delivered
+            # (RetryPolicy: no limit unless the caller sets one).
+            limit = pipe.retry.max_attempts
+            if limit is not None and attempts >= limit:
                 pipe.watermark.send_to_dead_letter(
                     ts=ts,
                     pipeline=pipe.name,
