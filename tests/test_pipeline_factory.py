@@ -580,3 +580,51 @@ def test_bad_receivers_refuse_the_pipeline(tmp_path, monkeypatch, bad):
     m["pipeline"][0]["transport"]["receivers"] = bad
     with pytest.raises(ValueError, match="receivers"):
         build_pipelines(m, watermark=_wm())
+
+
+# ---- a sigmondb table this build cannot map is refused at build ------------
+
+
+def _status_manifest(tmp_path, *, database="sigmondb", table="station_status"):
+    m = _sigmondb_manifest(tmp_path, tar_tag="chirp-status")
+    m["pipeline"][0]["name"] = "chirp-status"
+    m["pipeline"][0]["source"]["database"] = database
+    m["pipeline"][0]["source"]["table"] = table
+    return m
+
+
+@pytest.mark.parametrize("database,table", [
+    ("sigmondb", "station_status"),
+    ("sigmondb", "sigmondb.station_status"),
+    ("", "sigmondb.station_status"),
+    ("SigmonDB", "Station_Status"),
+])
+def test_factory_refuses_sigmondb_table_without_chirp_mapping(
+        tmp_path, monkeypatch, database, table):
+    monkeypatch.setenv("SIGMOND_SQLITE_PATH", str(tmp_path / "sink.db"))
+    m = _status_manifest(tmp_path, database=database, table=table)
+    with pytest.raises(ValueError) as ei:
+        build_pipelines(m, watermark=_wm())
+    msg = str(ei.value)
+    assert "sigmondb.station_status" in msg
+    assert "no chirp/ mapping" in msg
+    assert "restart" in msg and "queued" in msg
+
+
+@pytest.mark.parametrize("database,table", [
+    ("sigmondb", "station_drift"),
+    ("sigmondb", "sigmondb.station_drift"),
+])
+def test_factory_builds_sigmondb_table_with_chirp_mapping(
+        tmp_path, monkeypatch, database, table):
+    monkeypatch.setenv("SIGMOND_SQLITE_PATH", str(tmp_path / "sink.db"))
+    m = _status_manifest(tmp_path, database=database, table=table)
+    assert len(build_pipelines(m, watermark=_wm())) == 1
+
+
+def test_factory_unmapped_check_ignores_other_transports(tmp_path, monkeypatch):
+    from hs_uploader.pipeline_factory import _refuse_unmapped_sigmondb
+    _refuse_unmapped_sigmondb({"database": "sigmondb", "table": "station_status"},
+                              {"type": "wsprnet"})
+    _refuse_unmapped_sigmondb({"database": "wspr", "table": "spots"},
+                              {"type": "wsprdaemon_tar"})
