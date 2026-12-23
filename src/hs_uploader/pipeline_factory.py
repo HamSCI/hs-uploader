@@ -315,23 +315,23 @@ def _sigmondb_table(source: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
-def _refuse_unmapped_sigmondb(source: Mapping[str, Any],
-                              transport: Mapping[str, Any]) -> None:
-    """A wsprdaemon_tar pipeline needs a chirp/ mapping for its sigmondb table.
+def _warn_unmapped_sigmondb(source: Mapping[str, Any],
+                            transport: Mapping[str, Any]) -> None:
+    """Log at ERROR when a wsprdaemon_tar pipeline reads a sigmondb table
+    this build has no chirp/ mapping for.
 
-    This build drops rows of a table that CHIRP_TABLES lacks.  Built anyway,
-    the pipeline would ack and lose them.  Refused, its cursor stays put and
-    the rows stay queued until the daemon restarts onto a release that maps
-    the table.
+    The pipeline still builds and runs: refusing it would take its whole
+    pipelines.d file (and every sibling in it) down on a fresh start.  The
+    transport's ship() holds the rows, so none is acked or lost.
     """
     if str(transport.get("type", "")).strip().lower() != "wsprdaemon_tar":
         return
     table = _sigmondb_table(source)
     if table is not None and table not in CHIRP_TABLES:
-        raise ValueError(
-            f"wsprdaemon_tar pipeline reads {table}, but this hs-uploader "
-            f"build has no chirp/ mapping for it; restart the daemon onto a "
-            f"release that carries it (rows stay queued, cursor untouched)")
+        logger.error(
+            "pipeline-factory: this build has no chirp/ mapping for %s; its "
+            "rows are held until hs-uploader restarts onto a release that "
+            "carries it", table)
 
 
 def _receivers(spec: Mapping[str, Any]) -> list[str]:
@@ -441,8 +441,7 @@ def build_entry(
     gate; the daemon passes its own, ``None`` keeps the library's defaults.
     """
     name = str(entry.get("name") or f"pipeline-{index}")
-    # Before the source opens: a refused entry must leave nothing behind.
-    _refuse_unmapped_sigmondb(entry["source"], entry["transport"])
+    _warn_unmapped_sigmondb(entry["source"], entry["transport"])
     source = _build_source(entry["source"],
                            default_start_at=default_start_at(origin),
                            sinks_dir=sinks_dir, marker=marker)

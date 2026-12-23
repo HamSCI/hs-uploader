@@ -218,7 +218,10 @@ def _unmapped_tables(batch: RecordBatch) -> list[str]:
 # it and answers ``retry_later`` again without uploading, so a replay never
 # acks and never advances the cursor.  When the retries run out the marker
 # goes to dead-letter, the cursor still stands, and the next pump reads the
-# same rows again: a build that maps the table ships them then.
+# same rows again: a build that maps the table ships them then.  Until a
+# restart onto such a build, that cycle leaves one marker in dead-letter per
+# hold (about 25-30 min); accepted.  After the restart, ``replay`` releases a
+# queued marker at once (see there).
 _HOLD_MAGIC = b"HSU-HOLD-UNMAPPED-SIGMONDB\n"
 
 
@@ -952,8 +955,9 @@ def build_wsprdaemon_tar_from_records(
                 if table not in chirp_skipped:
                     chirp_skipped.add(table)
                     logger.warning(
-                        "wsprdaemon-tar: no chirp/ mapping for %s; "
-                        "its rows are kept, not skipped (ship() holds them)",
+                        "wsprdaemon-tar: no chirp/ mapping for %s; this "
+                        "builder omits its rows (ship() holds such batches "
+                        "before building)",
                         table)
                 continue
             _, _, c_recv, c_site = _row_rx_identity(cols)
@@ -1266,8 +1270,8 @@ class WsprdaemonTarSftp(_ReceiptsMixin):
         unmapped = _unmapped_tables(batch)
         if unmapped:
             # Never ack these rows: an ack advances the cursor past them.
-            # Hold the whole batch, mapped rows too, so nothing ships out
-            # of order and the cursor stays behind every row of it.
+            # Hold the whole batch.  A mixed batch's mapped rows wait with
+            # it to keep order; only a multi-table source can produce one.
             reason = ("no chirp/ mapping for " + ", ".join(unmapped)
                       + " in this hs-uploader build; rows kept, restart the "
                         "daemon onto a release that carries it")
@@ -1357,6 +1361,11 @@ class WsprdaemonTarSftp(_ReceiptsMixin):
     def replay(self, payload_blob: bytes, identity) -> Outcome:
         if payload_blob.startswith(_HOLD_MAGIC):
             tables = payload_blob[len(_HOLD_MAGIC):].decode(errors="replace")
+            if all(t in CHIRP_TABLES for t in tables.split(",")):
+                # This build maps them now: dead-letter the marker at once;
+                # the cursor never moved, so the next pump re-reads the rows.
+                return Outcome.permanent_failure(
+                    f"hold released: {tables} now mapped")
             logger.warning("wsprdaemon-tar: still no chirp/ mapping for %s; "
                            "rows kept", tables)
             return Outcome.retry_later(f"no chirp/ mapping for {tables}")

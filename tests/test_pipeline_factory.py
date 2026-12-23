@@ -582,7 +582,7 @@ def test_bad_receivers_refuse_the_pipeline(tmp_path, monkeypatch, bad):
         build_pipelines(m, watermark=_wm())
 
 
-# ---- a sigmondb table this build cannot map is refused at build ------------
+# ---- a sigmondb table this build cannot map: built, logged at ERROR ------------
 
 
 def _status_manifest(tmp_path, *, database="sigmondb", table="station_status"):
@@ -599,16 +599,17 @@ def _status_manifest(tmp_path, *, database="sigmondb", table="station_status"):
     ("", "sigmondb.station_status"),
     ("SigmonDB", "Station_Status"),
 ])
-def test_factory_refuses_sigmondb_table_without_chirp_mapping(
-        tmp_path, monkeypatch, database, table):
+def test_factory_builds_unmapped_sigmondb_table_and_logs_error(
+        tmp_path, monkeypatch, caplog, database, table):
     monkeypatch.setenv("SIGMOND_SQLITE_PATH", str(tmp_path / "sink.db"))
     m = _status_manifest(tmp_path, database=database, table=table)
-    with pytest.raises(ValueError) as ei:
-        build_pipelines(m, watermark=_wm())
-    msg = str(ei.value)
-    assert "sigmondb.station_status" in msg
-    assert "no chirp/ mapping" in msg
-    assert "restart" in msg and "queued" in msg
+    with caplog.at_level("ERROR"):
+        pipes = build_pipelines(m, watermark=_wm())
+    assert len(pipes) == 1
+    msgs = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any("sigmondb.station_status" in x and "no chirp/ mapping" in x
+               and "held" in x and "restarts onto a release" in x
+               for x in msgs), msgs
 
 
 @pytest.mark.parametrize("database,table", [
@@ -616,15 +617,17 @@ def test_factory_refuses_sigmondb_table_without_chirp_mapping(
     ("sigmondb", "sigmondb.station_drift"),
 ])
 def test_factory_builds_sigmondb_table_with_chirp_mapping(
-        tmp_path, monkeypatch, database, table):
+        tmp_path, monkeypatch, caplog, database, table):
     monkeypatch.setenv("SIGMOND_SQLITE_PATH", str(tmp_path / "sink.db"))
     m = _status_manifest(tmp_path, database=database, table=table)
-    assert len(build_pipelines(m, watermark=_wm())) == 1
+    with caplog.at_level("ERROR"):
+        assert len(build_pipelines(m, watermark=_wm())) == 1
+    assert not [r for r in caplog.records if "no chirp/ mapping" in r.getMessage()]
 
 
 def test_factory_unmapped_check_ignores_other_transports(tmp_path, monkeypatch):
-    from hs_uploader.pipeline_factory import _refuse_unmapped_sigmondb
-    _refuse_unmapped_sigmondb({"database": "sigmondb", "table": "station_status"},
+    from hs_uploader.pipeline_factory import _warn_unmapped_sigmondb
+    _warn_unmapped_sigmondb({"database": "sigmondb", "table": "station_status"},
                               {"type": "wsprnet"})
-    _refuse_unmapped_sigmondb({"database": "wspr", "table": "spots"},
+    _warn_unmapped_sigmondb({"database": "wspr", "table": "spots"},
                               {"type": "wsprdaemon_tar"})

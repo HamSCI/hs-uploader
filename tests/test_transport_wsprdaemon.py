@@ -1781,6 +1781,7 @@ def test_ftp_fallback_ack_reads_ftp_host(tmp_path):
 # ---- a sigmondb table this build cannot map: hold, never ack ----------------
 
 from unittest.mock import MagicMock  # noqa: E402
+import hs_uploader.transports.wsprdaemon as _wsmod  # noqa: E402
 
 
 def _status_rec():
@@ -1874,3 +1875,24 @@ def test_orchestrator_keeps_cursor_and_queues_a_hold_for_unmapped_rows(tmp_path)
     up.pump()                                 # not due yet; nothing re-shipped
     assert wm.deliverable_count("chirp-status") == 1
     t._upload_tar.assert_not_called()
+
+
+def test_replay_releases_a_hold_once_the_table_is_mapped(monkeypatch):
+    t = _held_transport()
+    blob = t.serialize_for_retry(_batch_of(_status_rec()), _ID)
+    assert t.replay(blob, _ID).kind == "retry_later"
+    monkeypatch.setitem(_wsmod.CHIRP_TABLES, "sigmondb.station_status",
+                        "station_status")
+    out = t.replay(blob, _ID)
+    assert out.kind == "permanent"
+    assert out.reason == "hold released: sigmondb.station_status now mapped"
+    t._upload_tar.assert_not_called()
+
+
+def test_replay_keeps_a_hold_while_any_named_table_is_unmapped(monkeypatch):
+    t = _held_transport()
+    blob = t.serialize_for_retry(
+        _batch_of(_status_rec(),
+                  _chirp_rec("sigmondb.other", time="2026-12-23T01:00:00Z")), _ID)
+    monkeypatch.setitem(_wsmod.CHIRP_TABLES, "sigmondb.station_status", "x")
+    assert t.replay(blob, _ID).kind == "retry_later"

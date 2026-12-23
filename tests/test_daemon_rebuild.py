@@ -999,43 +999,28 @@ def _watermark_rows(db):
         c.close()
 
 
-def test_unmapped_sigmondb_pipeline_refused_good_one_kept_cursor_untouched(
+def test_unmapped_sigmondb_pipeline_builds_logs_error_siblings_unaffected(
         station, caplog):
     station.legacy()
     station.file("good.toml", _entry("good"))
     station.file("status.toml", _UNMAPPED_ENTRY)
     with caplog.at_level(logging.INFO):
         r, up, _ = station.runner()
-    assert _names(up.pipelines) == ["good"]
+    assert sorted(_names(up.pipelines)) == ["chirp-status", "good"]
     errs = [rec.getMessage() for rec in caplog.records
             if rec.levelno >= logging.ERROR]
-    assert any("chirp-status" in m and "sigmondb.station_status" in m
-               and "no chirp/ mapping" in m for m in errs), errs
-    assert "sigmondb.station_status" in \
-        station.rows()["pipelines.d/status.toml"]["refused_reason"]
-    up.pump()
-    assert "chirp-status" not in station.rows()
-    counts = _watermark_rows(station.db)
-    assert counts["deliverables"] == 0 and counts["dead_letter"] == 0
-    # the only cursor is the good pipeline's own
-    import sqlite3
-    c = sqlite3.connect(str(station.db))
-    try:
-        keys = [row[0] for row in c.execute("SELECT source_id FROM watermarks")]
-    finally:
-        c.close()
-    assert keys and all(k.startswith("track:") for k in keys), keys
+    assert any("sigmondb.station_status" in m and "no chirp/ mapping" in m
+               for m in errs), errs
+    assert "pipelines.d/status.toml" not in station.rows()   # not refused
+    assert station.rows()["good"]["refused_reason"] == ""
 
 
-def test_unmapped_sigmondb_pipeline_refused_at_rebuild_keeps_the_rest(station):
+def test_unmapped_sigmondb_pipeline_added_at_rebuild_keeps_the_rest(station):
     station.legacy()
     station.file("good.toml", _entry("good"))
     r, up, _ = station.runner()
     good = _by_name(up, "good")
     station.file("status.toml", _UNMAPPED_ENTRY)
     r.rebuild(up)
-    assert _names(up.pipelines) == ["good"] and _by_name(up, "good") is good
-    assert "no chirp/ mapping" in \
-        station.rows()["pipelines.d/status.toml"]["refused_reason"]
-    up.pump()
-    assert _watermark_rows(station.db)["deliverables"] == 0
+    assert sorted(_names(up.pipelines)) == ["chirp-status", "good"]
+    assert _by_name(up, "good") is good
