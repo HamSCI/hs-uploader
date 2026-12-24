@@ -254,8 +254,10 @@ station operator (CLI inspection/recovery) · sigmond's
   pipeline's tally isn't mis-logged.
 - `HSU-F-043` `[CODE]` ✅ On `retry_later` the orchestrator SHALL enqueue
   a deliverable at `delay_for(0)` and re-attempt with capped exponential
-  back-off up to `max_attempts`, then dead-letter; on `permanent` it
-  SHALL dead-letter immediately.
+  back-off until it is delivered.  A transient failure SHALL NOT
+  dead-letter unless the caller sets `max_attempts` (default `None`: no
+  limit; a satellite-linked station is down for hours every day).  On
+  `permanent` it SHALL dead-letter immediately.
 - `HSU-F-044` `[CODE]` ✅ An optional `on_batch_outcome(pipeline, batch,
   outcome)` callback SHALL fire for every first-attempt outcome kind, and
   exceptions in it SHALL be swallowed (visibility, not control).
