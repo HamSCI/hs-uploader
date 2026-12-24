@@ -969,3 +969,58 @@ def test_ungoverned_only_client_gets_no_would_read_line(
     with caplog.at_level(logging.INFO, logger="hs_uploader"):
         station.runner()
     assert _would(caplog) == []
+
+
+# ---- a pipeline whose sigmondb table this build cannot map ---------------------
+
+_UNMAPPED_ENTRY = textwrap.dedent("""
+    [[pipeline]]
+    name = "chirp-status"
+    [pipeline.source]
+    type = "sqlite"
+    database = "sigmondb"
+    table = "station_status"
+    [pipeline.transport]
+    type = "wsprdaemon_tar"
+    servers = ["gw1.wsprdaemon.org"]
+    receiver = "AC0G_S"
+    tar_tag = "chirp-status"
+""")
+
+
+def _watermark_rows(db):
+    import sqlite3
+    c = sqlite3.connect(str(db))
+    try:
+        return {t: c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                for t in ("watermarks", "attempts", "deliverables",
+                          "dead_letter")}
+    finally:
+        c.close()
+
+
+def test_unmapped_sigmondb_pipeline_builds_logs_error_siblings_unaffected(
+        station, caplog):
+    station.legacy()
+    station.file("good.toml", _entry("good"))
+    station.file("status.toml", _UNMAPPED_ENTRY)
+    with caplog.at_level(logging.INFO):
+        r, up, _ = station.runner()
+    assert sorted(_names(up.pipelines)) == ["chirp-status", "good"]
+    errs = [rec.getMessage() for rec in caplog.records
+            if rec.levelno >= logging.ERROR]
+    assert any("sigmondb.station_status" in m and "no chirp/ mapping" in m
+               for m in errs), errs
+    assert "pipelines.d/status.toml" not in station.rows()   # not refused
+    assert station.rows()["good"]["refused_reason"] == ""
+
+
+def test_unmapped_sigmondb_pipeline_added_at_rebuild_keeps_the_rest(station):
+    station.legacy()
+    station.file("good.toml", _entry("good"))
+    r, up, _ = station.runner()
+    good = _by_name(up, "good")
+    station.file("status.toml", _UNMAPPED_ENTRY)
+    r.rebuild(up)
+    assert sorted(_names(up.pipelines)) == ["chirp-status", "good"]
+    assert _by_name(up, "good") is good

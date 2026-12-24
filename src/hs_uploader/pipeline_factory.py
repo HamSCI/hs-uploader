@@ -57,7 +57,7 @@ from .transports.heartbeat_sftp import HeartbeatSftp
 from .transports.pskreporter import PskReporterTcp
 from .transports.psws_magnetometer import PswsDatasetSftp
 from .transports.wsprdaemon import (
-    WsprdaemonTarFtp, WsprdaemonTarSftp, check_tar_tag)
+    CHIRP_TABLES, WsprdaemonTarFtp, WsprdaemonTarSftp, check_tar_tag)
 from .transports.wsprnet import WsprNet
 from .watermark.sqlite import SqliteWatermarkStore, default_path
 
@@ -300,6 +300,40 @@ def _refuse_untagged_sigmondb(source: Mapping[str, Any],
             "(its tar must not share a name with a spot tar)")
 
 
+def _sigmondb_table(source: Mapping[str, Any]) -> Optional[str]:
+    """The fully qualified sigmondb table a source reads, or None.
+
+    A manifest spells it ``database = "sigmondb"`` with ``table =
+    "station_status"``, or ``table = "sigmondb.station_status"``.
+    """
+    db = str(source.get("database", "")).strip().lower()
+    table = str(source.get("table", "")).strip().lower()
+    if table.startswith("sigmondb."):
+        return table
+    if db == "sigmondb" and table:
+        return f"sigmondb.{table}"
+    return None
+
+
+def _warn_unmapped_sigmondb(source: Mapping[str, Any],
+                            transport: Mapping[str, Any]) -> None:
+    """Log at ERROR when a wsprdaemon_tar pipeline reads a sigmondb table
+    this build has no chirp/ mapping for.
+
+    The pipeline still builds and runs: refusing it would take its whole
+    pipelines.d file (and every sibling in it) down on a fresh start.  The
+    transport's ship() holds the rows, so none is acked or lost.
+    """
+    if str(transport.get("type", "")).strip().lower() != "wsprdaemon_tar":
+        return
+    table = _sigmondb_table(source)
+    if table is not None and table not in CHIRP_TABLES:
+        logger.error(
+            "pipeline-factory: this build has no chirp/ mapping for %s; its "
+            "rows are held until hs-uploader restarts onto a release that "
+            "carries it", table)
+
+
 def _receivers(spec: Mapping[str, Any]) -> list[str]:
     """The ``receivers`` a transporter declares it carries rows for.
 
@@ -407,6 +441,7 @@ def build_entry(
     gate; the daemon passes its own, ``None`` keeps the library's defaults.
     """
     name = str(entry.get("name") or f"pipeline-{index}")
+    _warn_unmapped_sigmondb(entry["source"], entry["transport"])
     source = _build_source(entry["source"],
                            default_start_at=default_start_at(origin),
                            sinks_dir=sinks_dir, marker=marker)

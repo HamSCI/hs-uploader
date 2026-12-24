@@ -1776,3 +1776,123 @@ def test_ftp_fallback_ack_reads_ftp_host(tmp_path):
     assert out.sha256 == hashlib.sha256(got["data"]).hexdigest()
     assert got["cmd"].endswith("/" + out.artifact)
     assert out.n_bytes == len(got["data"])
+
+
+# ---- a sigmondb table this build cannot map: hold, never ack ----------------
+
+from unittest.mock import MagicMock  # noqa: E402
+import hs_uploader.transports.wsprdaemon as _wsmod  # noqa: E402
+
+
+def _status_rec():
+    return _chirp_rec("sigmondb.station_status", time="2026-12-23T01:00:00Z", v=1)
+
+
+def _held_transport(**kw):
+    t = WsprdaemonTarSftp(servers=["gw1"], receiver="AC0G_B4",
+                          tar_tag="chirp-status", **kw)
+    t._upload_tar = MagicMock(return_value=(Outcome.acked(), "gw1"))
+    return t
+
+
+def _batch_of(*recs):
+    return RecordBatch(records=list(recs), cursor_after=b"9")
+
+
+def test_ship_holds_a_batch_of_only_unmapped_sigmondb_rows(caplog):
+    t = _held_transport()
+    with caplog.at_level("WARNING"):
+        out = t.ship(_batch_of(_status_rec()), _ID)
+    assert out.kind == "retry_later" and out.kind != "acked"
+    assert "sigmondb.station_status" in out.reason
+    t._upload_tar.assert_not_called()
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("no chirp/ mapping for sigmondb.station_status" in m
+               and "kept" in m and "skipping" not in m for m in msgs), msgs
+
+
+def test_ship_holds_a_mixed_batch_whole_and_ships_nothing():
+    t = _held_transport()
+    mixed = _batch_of(_chirp_rec("sigmondb.arrival", time="2026-12-23T01:00:00Z"),
+                      _status_rec())
+    out = t.ship(mixed, _ID)
+    assert out.kind == "retry_later"
+    t._upload_tar.assert_not_called()
+
+
+def test_ship_holds_before_the_ftp_fallback_too():
+    ftp = MagicMock()
+    t = _held_transport(fallback_ftp=ftp)
+    assert t.ship(_batch_of(_status_rec()), _ID).kind == "retry_later"
+    ftp._ship.assert_not_called()
+
+
+def test_serialize_for_retry_of_an_unmapped_batch_does_not_raise_and_replays_held():
+    t = _held_transport()
+    blob = t.serialize_for_retry(_batch_of(_status_rec()), _ID)
+    assert isinstance(blob, bytes) and blob
+    out = t.replay(blob, _ID)
+    assert out.kind == "retry_later"          # never acked, never uploaded
+    t._upload_tar.assert_not_called()
+
+
+def test_mapped_only_batch_still_ships():
+    t = _held_transport()
+    out = t.ship(_batch_of(_chirp_rec("sigmondb.arrival",
+                                      time="2026-12-23T01:00:00Z", x=1)), _ID)
+    assert out.kind == "acked"
+    t._upload_tar.assert_called_once()
+
+
+def test_malformed_psk_rows_are_still_skipped_and_acked():
+    t = _held_transport()
+    bad = Record(table="psk.spots", time=datetime(2026, 12, 23, tzinfo=timezone.utc),
+                 columns={"mode": "jt65"})
+    assert t.ship(_batch_of(bad), _ID).kind == "acked"
+
+
+def test_orchestrator_keeps_cursor_and_queues_a_hold_for_unmapped_rows(tmp_path):
+    from hs_uploader.core import Pipeline, Uploader
+    from hs_uploader.watermark.sqlite import SqliteWatermarkStore
+
+    class Src:
+        def source_id(self): return "src:status"
+        def health(self): return "ok"
+        def commit(self, token): pass
+        def iter_batches(self, cursor, limit):
+            if cursor == b"":
+                yield _batch_of(_status_rec())
+
+    wm = SqliteWatermarkStore(tmp_path / "wm.db")
+    t = _held_transport()
+    pipe = Pipeline(name="chirp-status", source=Src(), transport=t,
+                    watermark=wm, identity=_ID)
+    up = Uploader([pipe], inline_single=True)
+    up.pump()
+    assert wm.get_cursor(pipe.source_id(), pipe.dest_id(),
+                         t.primary_table()) in (None, b"")
+    assert wm.deliverable_count("chirp-status") == 1
+    up.pump()                                 # not due yet; nothing re-shipped
+    assert wm.deliverable_count("chirp-status") == 1
+    t._upload_tar.assert_not_called()
+
+
+def test_replay_releases_a_hold_once_the_table_is_mapped(monkeypatch):
+    t = _held_transport()
+    blob = t.serialize_for_retry(_batch_of(_status_rec()), _ID)
+    assert t.replay(blob, _ID).kind == "retry_later"
+    monkeypatch.setitem(_wsmod.CHIRP_TABLES, "sigmondb.station_status",
+                        "station_status")
+    out = t.replay(blob, _ID)
+    assert out.kind == "permanent"
+    assert out.reason == "hold released: sigmondb.station_status now mapped"
+    t._upload_tar.assert_not_called()
+
+
+def test_replay_keeps_a_hold_while_any_named_table_is_unmapped(monkeypatch):
+    t = _held_transport()
+    blob = t.serialize_for_retry(
+        _batch_of(_status_rec(),
+                  _chirp_rec("sigmondb.other", time="2026-12-23T01:00:00Z")), _ID)
+    monkeypatch.setitem(_wsmod.CHIRP_TABLES, "sigmondb.station_status", "x")
+    assert t.replay(blob, _ID).kind == "retry_later"

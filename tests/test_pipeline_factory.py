@@ -580,3 +580,54 @@ def test_bad_receivers_refuse_the_pipeline(tmp_path, monkeypatch, bad):
     m["pipeline"][0]["transport"]["receivers"] = bad
     with pytest.raises(ValueError, match="receivers"):
         build_pipelines(m, watermark=_wm())
+
+
+# ---- a sigmondb table this build cannot map: built, logged at ERROR ------------
+
+
+def _status_manifest(tmp_path, *, database="sigmondb", table="station_status"):
+    m = _sigmondb_manifest(tmp_path, tar_tag="chirp-status")
+    m["pipeline"][0]["name"] = "chirp-status"
+    m["pipeline"][0]["source"]["database"] = database
+    m["pipeline"][0]["source"]["table"] = table
+    return m
+
+
+@pytest.mark.parametrize("database,table", [
+    ("sigmondb", "station_status"),
+    ("sigmondb", "sigmondb.station_status"),
+    ("", "sigmondb.station_status"),
+    ("SigmonDB", "Station_Status"),
+])
+def test_factory_builds_unmapped_sigmondb_table_and_logs_error(
+        tmp_path, monkeypatch, caplog, database, table):
+    monkeypatch.setenv("SIGMOND_SQLITE_PATH", str(tmp_path / "sink.db"))
+    m = _status_manifest(tmp_path, database=database, table=table)
+    with caplog.at_level("ERROR"):
+        pipes = build_pipelines(m, watermark=_wm())
+    assert len(pipes) == 1
+    msgs = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any("sigmondb.station_status" in x and "no chirp/ mapping" in x
+               and "held" in x and "restarts onto a release" in x
+               for x in msgs), msgs
+
+
+@pytest.mark.parametrize("database,table", [
+    ("sigmondb", "station_drift"),
+    ("sigmondb", "sigmondb.station_drift"),
+])
+def test_factory_builds_sigmondb_table_with_chirp_mapping(
+        tmp_path, monkeypatch, caplog, database, table):
+    monkeypatch.setenv("SIGMOND_SQLITE_PATH", str(tmp_path / "sink.db"))
+    m = _status_manifest(tmp_path, database=database, table=table)
+    with caplog.at_level("ERROR"):
+        assert len(build_pipelines(m, watermark=_wm())) == 1
+    assert not [r for r in caplog.records if "no chirp/ mapping" in r.getMessage()]
+
+
+def test_factory_unmapped_check_ignores_other_transports(tmp_path, monkeypatch):
+    from hs_uploader.pipeline_factory import _warn_unmapped_sigmondb
+    _warn_unmapped_sigmondb({"database": "sigmondb", "table": "station_status"},
+                              {"type": "wsprnet"})
+    _warn_unmapped_sigmondb({"database": "wspr", "table": "spots"},
+                              {"type": "wsprdaemon_tar"})
