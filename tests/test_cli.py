@@ -272,6 +272,7 @@ def test_capabilities_features_names_what_this_release_does():
                           "sigmondb-hfdl-probe\nsigmondb-hfdl-squitter\n"
                           "sigmondb-scout\n"
                           "sigmondb-station-drift\n"
+                          "sigmondb-station-status\n"
                           "sigmondb-tar\nswitch-files\n")
     assert out.stdout.splitlines() == sorted(out.stdout.splitlines())
 
@@ -283,6 +284,11 @@ def test_capabilities_lists_sigmondb_tar():
 def test_capabilities_lists_sigmondb_station_drift():
     # sigmond renders its drift pipeline only for an hs-uploader that says so.
     assert "sigmondb-station-drift" in _run_caps("--features").stdout.splitlines()
+
+
+def test_capabilities_lists_sigmondb_station_status():
+    # The station status rows ride the tar only from a release that says so.
+    assert "sigmondb-station-status" in _run_caps("--features").stdout.split()
 
 
 def test_capabilities_lists_sigmondb_scout():

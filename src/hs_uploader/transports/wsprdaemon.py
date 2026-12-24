@@ -241,7 +241,8 @@ CHIRP_TABLES = {"sigmondb.arrival": "arrival", "sigmondb.capture": "capture",
                 "sigmondb.hfdl_frame": "hfdl_frame",
                 "sigmondb.hfdl_heard": "hfdl_heard",
                 "sigmondb.hfdl_listen": "hfdl_listen",
-                "sigmondb.hfdl_squitter": "hfdl_squitter"}
+                "sigmondb.hfdl_squitter": "hfdl_squitter",
+                "sigmondb.station_status": "station_status"}
 
 # wsprdaemon.org's shared FTP-fallback bootstrap credential — the same
 # `noisegraphs` account every wsprdaemon client uses to ship its first tar

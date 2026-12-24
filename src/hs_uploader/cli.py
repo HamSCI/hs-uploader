@@ -43,9 +43,12 @@ from .watermark.sqlite import SqliteWatermarkStore, default_path
 # sigmondb.scout_dwell rows (chirp/.../sweep.jsonl, scout_dwell.jsonl).
 # "sigmondb-station-drift": the wsprdaemon tar carries sigmondb.station_drift
 # rows (chirp/.../station_drift.jsonl); an older release drops them.
+# "sigmondb-station-status": the wsprdaemon tar carries sigmondb.station_status
+# rows (chirp/.../station_status.jsonl); an older release drops them.
 FEATURES = ("gate", "pipelines.d", "send-log-v3", "sender-key",
             "sigmondb-hfdl-probe", "sigmondb-hfdl-squitter", "sigmondb-scout",
-            "sigmondb-station-drift", "sigmondb-tar", "switch-files")
+            "sigmondb-station-drift", "sigmondb-station-status", "sigmondb-tar",
+            "switch-files")
 
 # The production manifest; sinks/ beside it is the real switch directory.
 _REAL_MANIFEST = "/etc/hs-uploader/pipelines.toml"
